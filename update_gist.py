@@ -17,7 +17,7 @@ SPORTS = [
     ("walking", "🚶", "Walking"),
     ("cycling", "🚴", "Cycling"),
 ]
-BAR_LEN = 25
+BAR_LEN = 20
 
 STATS_SQL = """
     select sport, count(*), coalesce(round(sum(distance_km), 1), 0)
