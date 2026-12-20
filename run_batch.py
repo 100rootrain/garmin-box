@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""garmin-box 수집 진입점. Windows에서는 GarminBox.exe가 `-I -X utf8 --await-start`로 실행한다.
+"""garmin-box 수집 진입점. Windows에서는 GarminBox.exe가 `-I -X utf8 --await-start`로, Mac에서는 setup_mac.py가 실행한다.
 
 모드: check(연결 확인) / setup(테이블 생성 + 최초 전체 수집) / sync(매일 수집).
 stdout은 한 줄 JSON 이벤트, 종료 코드는 EXIT_*. 파일 로그는 비밀값을 지운 뒤에만 쓴다.
@@ -11,6 +11,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import traceback
@@ -28,6 +29,13 @@ CHECK_TOKEN = GARMINDB_DIR / "garmin_tokens.check.json"  # 연결 확인용. 운
 ENV_FILE = Path.home() / ".garmin-box.env"
 ENV_KEYS = ("SUPA_DSN", "GITHUB_TOKEN", "GIST_ID", "GIST_FILENAME")
 REAUTH_MESSAGE = "Garmin 재인증이 필요합니다. garmin-box를 열어 비밀번호 칸을 비운 채 연결 확인을 누르세요."
+
+
+def state_directory():
+    """설정 완료 표시·상태·로그 폴더. Windows는 EXE의 Paths.InstallDir과 같은 위치다."""
+    local = os.environ.get("LOCALAPPDATA")
+    return (Path(local) if local else Path.home() / "Library" / "Application Support") / "garmin-box"
+
 
 REDACT = lambda text: text  # main()에서 실제 비밀값으로 바꾼다
 WARNINGS = []
@@ -424,7 +432,7 @@ def sync(mode, values, prompt_allowed, log, factory=None):
     emit("progress", stage="list", message=f"Garmin 활동 {total}건 확인")
     # Windows 전체 동기화의 DB 경로는 Garmin 설정에서 계산한 값이 우선한다 (.env에 중복 저장하지 않는다)
     env = child_env(values, GARMIN_SQLITE=str(db_path))
-    cli = Path(sys.executable).parent / "Scripts" / "garmindb_cli.py"
+    cli = Path(sysconfig.get_path("scripts")) / "garmindb_cli.py"  # Windows는 Scripts, Mac은 bin
     activities_dir = Path(config.get_activities_dir())
 
     def run_cli(latest):
@@ -561,7 +569,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     global REDACT
-    state_dir = Path(os.environ["LOCALAPPDATA"]) / "garmin-box"
+    state_dir = state_directory()
     log = lambda line: None  # .env 읽기·로그 폴더 준비가 실패해도 아래에서 failed 이벤트와 상태를 남긴다
     try:
         values = {**read_env_file(ENV_FILE), **{k: os.environ[k] for k in ENV_KEYS if os.environ.get(k)}}

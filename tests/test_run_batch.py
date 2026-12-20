@@ -61,6 +61,14 @@ class StartupFailureTests(unittest.TestCase):
         self.assertIn('"failed"', out.getvalue())
 
 
+class StateDirectoryTests(unittest.TestCase):
+    def test_local_app_data_wins_and_mac_uses_application_support(self):
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": "base"}):
+            self.assertEqual(run_batch.state_directory(), Path("base") / "garmin-box")
+            del os.environ["LOCALAPPDATA"]
+            self.assertEqual(run_batch.state_directory(), Path.home() / "Library" / "Application Support" / "garmin-box")
+
+
 class EnvAndRedactionTests(unittest.TestCase):
     def test_env_file_keeps_equals_unicode_and_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
