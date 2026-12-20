@@ -436,7 +436,9 @@ def sync(mode, values, prompt_allowed, log, factory=None):
     try:
         check_schema(values["SUPA_DSN"], create=mode == "setup")
     except psycopg.OperationalError as error:
-        raise Failure("network", f"Supabase에 연결하지 못했습니다: {error}") from error
+        # 예약 실행은 network만 다시 시도한다. 로그인 거절은 접속 실패와 예외 타입이 같고 sqlstate도 없어, 서버가 보낸 FATAL로 구분한다
+        answered = error.sqlstate or "FATAL:" in str(error)
+        raise Failure("supabase" if answered else "network", f"Supabase에 연결하지 못했습니다: {error}") from error
     config = saved_garmin_config()
     emit("progress", stage="login", message="Garmin 로그인")
     adapter = garmin_login(config, prompt_allowed, factory)
