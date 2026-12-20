@@ -525,7 +525,8 @@ class PostgresCheckTests(unittest.TestCase):
             return run_batch.check_item(lambda: run_batch.check_postgres(dsn))
 
     def test_unescaped_password_characters_are_explained_without_leaking(self):
-        for password, fix in (("front@tail", "@ → %40"), ("front/tail", "/ → %2F"), ("front%zztail", "% → %25"), ("front tail", "공백 → %20")):
+        for password, fix in (("front@tail", "@ → %40"), ("front/tail", "/ → %2F"), ("front%zztail", "% → %25"), ("front tail", "공백 → %20"),
+                              ("front@x/tail", "@ → %40, / → %2F"), ("front/x?tail", "/ → %2F")):
             result = self.failure(f"postgresql://postgres.ref:{password}@pooler.example.com:5432/postgres")
             self.assertEqual((result["ok"], result["kind"]), (False, "input"))
             self.assertIn(fix, result["message"])
@@ -539,7 +540,9 @@ class PostgresCheckTests(unittest.TestCase):
 
     def test_other_failures_keep_the_original_reason(self):
         for dsn in ("postgresql://postgres:front%40tail@pooler.example.com:5432/postgres", "host=pooler.example.com password=front@tail",
-                    "postgresql://postgres:front@pooler.example.com:5432/postgres?application_name=garmin@mac"):
+                    "postgresql://postgres:front@pooler.example.com:5432/postgres?application_name=garmin@mac",
+                    "postgresql://postgres:front@pooler.example.com:5432/postgres?%61pplication_name=garmin@mac",
+                    "postgresql://postgres:front@pooler.example.com:5432/db@unit", "postgresql://pooler.example.com:5432/postgres?user=me@mac"):
             result = self.failure(dsn, "connection refused")
             self.assertEqual((result["kind"], "connection refused" in result["message"]), ("unexpected", True), dsn)
 

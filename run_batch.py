@@ -499,6 +499,17 @@ def check_github(token, gist_ref):
             "files": sorted(gist["files"]), "url": gist["html_url"]}
 
 
+def cut_by_password(dsn):
+    """비밀번호에 그대로 적은 특수문자 때문에 libpq가 주소를 잘못 끊었는지. 그러면 실제 서버 주소가 호스트나 DB 이름으로 밀려난다."""
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict
+    try:
+        parsed = conninfo_to_dict(dsn)
+    except psycopg.ProgrammingError:
+        return True
+    return "@" in parsed.get("host", "") or bool(re.search("@.*[:/]", parsed.get("dbname", "")))
+
+
 def check_postgres(dsn):
     import psycopg
     try:
@@ -506,7 +517,7 @@ def check_postgres(dsn):
             pg.execute("select 1")
     except psycopg.Error:
         unescaped = dict.fromkeys(re.findall(r"[@/ ]|%(?![0-9A-Fa-f]{2})", uri_password(dsn)))
-        if not unescaped:
+        if not unescaped or not cut_by_password(dsn):
             raise
         fixes = ", ".join(f"{'공백' if c == ' ' else c} → {quote(c, safe='')}" for c in unescaped)
         raise Failure("input", f"연결 문자열의 비밀번호에 있는 특수문자를 바꿔 입력하세요: {fixes} (서버 주소 앞의 @는 그대로 둡니다)") from None
