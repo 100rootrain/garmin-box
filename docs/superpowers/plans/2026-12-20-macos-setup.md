@@ -35,8 +35,8 @@
 
 **Interfaces:** Produces `run_batch.state_directory() -> Path`. `LOCALAPPDATA`가 있으면 그 아래, 없으면 `~/Library/Application Support` 아래의 `garmin-box`.
 
-- [ ] 실패하는 테스트: `LOCALAPPDATA` 없이 `state_directory()`가 Mac 경로를, 있으면 그 아래를 돌려준다. `sync`가 실행하는 CLI 경로는 `Path(sysconfig.get_path("scripts")) / "garmindb_cli.py"`다.
-- [ ] 구현 후 `python -m unittest discover -s tests -t .` 통과, 커밋
+- [x] 실패하는 테스트: `LOCALAPPDATA` 없이 `state_directory()`가 Mac 경로를, 있으면 그 아래를 돌려준다. `sync`가 실행하는 CLI 경로는 `Path(sysconfig.get_path("scripts")) / "garmindb_cli.py"`다.
+- [x] 구현 후 `python -m unittest discover -s tests -t .` 통과, 커밋
 
 ### Task 2: 설정 저장과 잠금
 
@@ -50,14 +50,14 @@
 - `merge_garmin_config(existing: str | None, example: str, email, password: str | None) -> str`
 - `save_all(entered: dict, gist_id: str)`; `entered` 키는 `GARMIN_EMAIL`, `GARMIN_PASSWORD`, `SUPA_DSN`, `GITHUB_TOKEN`, `GIST_ID`, `GIST_FILENAME`, `schedule_time`
 
-- [ ] 실패하는 테스트
+- [x] 실패하는 테스트
   - 파일 권한 `600`, 폴더 `700`, 이미 있던 `644` 토큰도 `600`
   - 알 수 없는 Garmin 설정과 `.env` 키 보존, 비밀번호를 비우면 기존 값 유지, 깨진 설정은 덮어쓰지 않음
   - 같은 계정은 운영 토큰 유지, 계정이 바뀌면 삭제, 확인용 토큰은 운영 토큰으로 이동
   - 다른 계정 + 기존 DB면 `Failure("account")`이고 파일은 그대로
   - 중간에 실패하면 `config_complete`가 `false`
   - 잠금을 잡은 동안 두 번째 획득은 `Failure("busy")`
-- [ ] 구현, 통과, 커밋
+- [x] 구현, 통과, 커밋
 
 ### Task 3: run_batch.py 실행
 
@@ -68,12 +68,12 @@
 - 새 세션으로 실행하고 `SIGALRM`으로 제한 시간을 건다(인증 코드 입력을 기다리는 중에도 끊긴다). 예외로 빠져나가면 프로세스 그룹 전체를 끝낸다.
 - 잠금 fd를 자식에게 넘겨, 부모가 강제 종료돼도 자식이 끝날 때까지 잠금이 유지된다.
 
-- [ ] 실패하는 테스트 (대역 스크립트를 실제 하위 프로세스로 실행)
+- [x] 실패하는 테스트 (대역 스크립트를 실제 하위 프로세스로 실행)
   - 이벤트 수집, 인증 코드 전달
   - 부모 환경의 `GITHUB_TOKEN`은 전달되지 않고 `env`로 준 값만 전달
   - 시간 초과와 `KeyboardInterrupt` 때 손자 프로세스까지 종료하고 실패 상태 기록
   - 상태를 남기지 못한 오류 종료는 실패 상태 기록, `run_batch.py`가 남긴 상태는 덮어쓰지 않음
-- [ ] 구현, 통과, 커밋
+- [x] 구현, 통과, 커밋
 
 ### Task 4: 예약
 
@@ -81,11 +81,11 @@
 
 **Interfaces:** Produces `already_ran(at: str, now: datetime) -> bool`(now는 시간대 없는 현지 시각), `agent_plist(at: str) -> dict`, `register(at)`, `unregister()`, `registered() -> bool`, `scheduled() -> int`
 
-- [ ] 실패하는 테스트
+- [x] 실패하는 테스트
   - 09:10 예약: 오늘 09:12 기록이면 10:00에 건너뜀, 어제 09:12 기록이면 10:00에 실행·08:00에 건너뜀, 실패 기록도 실행한 것으로 봄, 기록 없음·깨짐·미래 시각은 실행
   - plist: `Label=garmin-box`, `StartCalendarInterval={"Hour": 9, "Minute": 10}`, `RunAtLoad=True`, 인자 끝이 `--scheduled`
   - `scheduled()`는 건너뛸 때 네트워크 대기와 실행을 하지 않고, 실행할 때 `prompt=False`
-- [ ] 구현, 통과. 이 Mac에서 실제 `register` → `registered` → 다시 `register` → `unregister` 확인, 커밋
+- [x] 구현, 통과. 이 Mac에서 실제 `register` → `registered` → 다시 `register` → `unregister` 확인, 커밋
 
 ### Task 5: 설치와 화면
 
@@ -93,18 +93,18 @@
 
 **Interfaces:** `setup_mac.py` 인자: 없음(첫 설정 또는 메뉴), `--sync`, `--scheduled`, `--install <소스 폴더>`
 
-- [ ] 실패하는 테스트 (`input`/`getpass`/`run` 대역)
+- [x] 실패하는 테스트 (`input`/`getpass`/`run` 대역)
   - 첫 설정: 확인 실패 → 빈 입력으로 방금 값 재사용 → 확인 성공 → 저장 → setup → 예약 등록
   - 새 이메일인데 비밀번호가 비면 다시 묻고, `[Y/n]`에서 `n`이면 저장하지 않고 확인용 토큰 삭제
   - 첫 동기화가 실패하면 예약하지 않음, 예약 실패는 동기화 성공과 구분
   - `setup.lock`이 잡혀 있으면 메뉴를 열지 않음
-- [ ] 구현. `setup_mac.sh`는 런타임 표식(배포본 SHA-256 + lock 파일 SHA-256)이 같으면 내려받기를 건너뛴다.
-- [ ] 임시 `HOME`에서 `setup_mac.sh`를 두 번 실행해 설치와 재사용을 확인하고, Intel용 wheel이 모두 있는지 `pip download --platform`으로 확인, 커밋
+- [x] 구현. `setup_mac.sh`는 런타임 표식(배포본 SHA-256 + lock 파일 SHA-256)이 같으면 내려받기를 건너뛴다.
+- [x] 임시 `HOME`에서 `setup_mac.sh`를 두 번 실행해 설치와 재사용을 확인하고, Intel용 wheel이 모두 있는지 `pip download --platform`으로 확인, 커밋
 
 ### Task 6: 안내
 
 **Files:** Modify `README.md`, `README.en.md`, `build/windows-requirements.lock`(주석), `tests/test_docs_and_launcher.py`
 
-- [ ] 실패하는 테스트: 한·영 README에 `setup_mac.sh`, `garmin-box.command`가 있고 `run_garmin_batch.sh`가 설치된 `setup_mac.py --sync`를 부른다.
-- [ ] Mac 설치, 자동 실행, 재인증, 해제·삭제 방법 작성, 전체 테스트 통과, 커밋
-- [ ] 푸시 후 이슈 #5를 연결한 PR 생성
+- [x] 실패하는 테스트: 한·영 README에 `setup_mac.sh`, `garmin-box.command`가 있고 `run_garmin_batch.sh`가 설치된 `setup_mac.py --sync`를 부른다.
+- [x] Mac 설치, 자동 실행, 재인증, 해제·삭제 방법 작성, 전체 테스트 통과, 커밋
+- [x] 푸시 후 이슈 #5를 연결한 PR 생성
