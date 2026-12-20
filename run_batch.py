@@ -511,7 +511,7 @@ def cut_by_password(dsn):
         parsed = conninfo_to_dict(dsn)
     except psycopg.ProgrammingError:
         return True
-    return "@" in parsed.get("host", "") or bool(re.search("@.*[:/]", parsed.get("dbname", "")))
+    return "@" in parsed.get("host", "") or bool(re.search(r"@[^@/]*:\d+(/|$)", parsed.get("dbname", "")))
 
 
 def check_postgres(dsn):

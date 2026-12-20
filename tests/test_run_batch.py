@@ -556,7 +556,8 @@ class PostgresCheckTests(unittest.TestCase):
         for dsn in ("postgresql://postgres:front%40tail@pooler.example.com:5432/postgres", "host=pooler.example.com password=front@tail",
                     "postgresql://postgres:front@pooler.example.com:5432/postgres?application_name=garmin@mac",
                     "postgresql://postgres:front@pooler.example.com:5432/postgres?%61pplication_name=garmin@mac",
-                    "postgresql://postgres:front@pooler.example.com:5432/db@unit", "postgresql://pooler.example.com:5432/postgres?user=me@mac"):
+                    "postgresql://postgres:front@pooler.example.com:5432/db@unit",
+                    "postgresql://postgres:front@pooler.example.com:5432/db@unit:archive", "postgresql://pooler.example.com:5432/postgres?user=me@mac"):
             result = self.failure(dsn, "connection refused")
             self.assertEqual((result["kind"], "connection refused" in result["message"]), ("unexpected", True), dsn)
 
