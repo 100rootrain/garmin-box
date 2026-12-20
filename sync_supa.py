@@ -44,7 +44,8 @@ def main() -> None:
         sys.exit("no activity rows in sqlite")
 
     # 한 트랜잭션: SQL·변환 오류면 with 블록이 전체 upsert를 롤백하고 예외로 실패 종료한다
-    with psycopg.connect(os.environ["SUPA_DSN"], connect_timeout=30) as pg, pg.cursor() as cur:
+    # prepare_threshold=None: Supabase Transaction pooler(6543)는 prepared statement를 지원하지 않는다
+    with psycopg.connect(os.environ["SUPA_DSN"], connect_timeout=30, prepare_threshold=None) as pg, pg.cursor() as cur:
         # ponytail: 전체 upsert 매회 실행, 건수가 수천 건 넘어가면 증분으로 전환
         if rows:
             cur.executemany(UPSERT_SQL, rows)

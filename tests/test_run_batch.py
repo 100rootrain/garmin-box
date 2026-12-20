@@ -475,6 +475,7 @@ class SyncSupaTests(unittest.TestCase):
                 os.environ["GARMIN_BOX_ALLOW_EMPTY"] = "1"
                 sync_supa.main()
                 cursor.executemany.assert_not_called()
+                self.assertIsNone(connect.call_args.kwargs["prepare_threshold"])   # Transaction pooler에서도 업로드된다
 
 
 class TokenWritingGarmin(FakeGarmin):
