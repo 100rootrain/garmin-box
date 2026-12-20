@@ -283,6 +283,14 @@ class ScheduleTests(HomeTestCase):
         wait.assert_not_called()
         run.assert_not_called()
 
+    def test_manual_sync_during_network_wait_replaces_the_scheduled_run_only_if_it_succeeded(self):
+        for result, runs in (("success", 0), ("failed", 1)):   # Wi-Fi가 없어 실패한 수동 동기화 때문에 그날 실행을 빠뜨리지 않는다
+            (setup_mac.STATE / "status.json").unlink(missing_ok=True)
+            with mock.patch.object(setup_mac, "wait_for_network", lambda: run_batch.write_status(setup_mac.STATE, "sync", result, "")), \
+                    mock.patch.object(setup_mac, "run", return_value=(0, {})) as run:
+                self.assertEqual(setup_mac.scheduled(), 0)
+            self.assertEqual(run.call_count, runs, result)
+
     def test_register_failure_is_reported(self):
         failed = mock.Mock(returncode=5, stderr="Bootstrap failed: 5")
         with mock.patch.object(setup_mac, "launchctl", return_value=failed), mock.patch("time.sleep"), \
