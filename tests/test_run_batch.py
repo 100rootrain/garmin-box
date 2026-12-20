@@ -403,6 +403,20 @@ class SchemaTests(unittest.TestCase):
             self.assertEqual(caught.exception.kind, "schema", mode)
             self.assertEqual(pg.execute.call_count, statements, mode)
 
+    def test_connection_failure_before_garmin_login_is_recorded_as_network(self):
+        """예약 실행은 이 종류의 실패만 다시 시도한다."""
+        import psycopg
+        values = {"SUPA_DSN": "host=x", "GITHUB_TOKEN": "t", "GIST_ID": "g"}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp}), redirect_stdout(io.StringIO()), \
+                mock.patch.object(run_batch, "read_env_file", return_value=values), mock.patch.object(run_batch, "require_config_complete"), \
+                mock.patch.object(run_batch, "garmin_login") as login, \
+                mock.patch("psycopg.connect", side_effect=psycopg.OperationalError("failed to resolve host 'x'")):
+            self.assertEqual(run_batch.main(["sync", "--no-prompt"]), run_batch.EXIT_FAIL)
+            status = json.loads((run_batch.state_directory() / "status.json").read_text(encoding="utf-8"))
+        login.assert_not_called()
+        self.assertEqual((status["result"], status["kind"]), ("failed", "network"))
+        self.assertIn("failed to resolve host", status["message"])
+
 
 class LocalIdsTests(unittest.TestCase):
     """요약 JSON 조건은 원격 ID의 수집 완료 판정에만 쓰고, 여분·건수는 sync_supa가 올리는 SQLite 전체 행으로 센다."""

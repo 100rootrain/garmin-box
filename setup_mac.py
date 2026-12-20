@@ -222,8 +222,8 @@ def scheduled():
         return 0
     wait_for_network()
     with lock() as held:
-        # 기다리는 동안 수동 동기화가 성공했으면 끝낸다. 실패했으면(Wi-Fi 없음 등) 그날 실행을 빠뜨리지 않게 이어서 실행한다
-        if read_json(STATE / "status.json").get("result") == "success" and already_ran(load_settings()["schedule_time"], datetime.now()):
+        # 기다리는 동안 수동 동기화가 끝났으면 실행하지 않는다. 연결하지 못해 실패한 것만 그날 실행을 빠뜨리지 않게 다시 한다
+        if read_json(STATE / "status.json").get("kind") != "network" and already_ran(load_settings()["schedule_time"], datetime.now()):
             return 0
         return run("sync", held, prompt=False)[0]
 

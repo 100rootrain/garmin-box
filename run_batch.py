@@ -432,7 +432,11 @@ def sync(mode, values, prompt_allowed, log, factory=None):
         need(values, key, label)
     # setup이 거부한 테이블을 지금 동기화·예약 실행이 반올림해 올리지 않게 모든 업로드 경로에서 검사한다
     emit("progress", stage="schema", message="Supabase 테이블 확인")
-    check_schema(values["SUPA_DSN"], create=mode == "setup")
+    import psycopg
+    try:
+        check_schema(values["SUPA_DSN"], create=mode == "setup")
+    except psycopg.OperationalError as error:
+        raise Failure("network", f"Supabase에 연결하지 못했습니다: {error}") from error
     config = saved_garmin_config()
     emit("progress", stage="login", message="Garmin 로그인")
     adapter = garmin_login(config, prompt_allowed, factory)
@@ -623,7 +627,7 @@ def main(argv=None):
     emit("failed", kind=failure.kind, message=str(failure))
     log(f"failed {failure.kind}: {failure}")
     if args.mode != "check":
-        write_status(state_dir, args.mode, "reauth" if failure.kind == "reauth" else "failed", REDACT(str(failure)))
+        write_status(state_dir, args.mode, "reauth" if failure.kind == "reauth" else "failed", REDACT(str(failure)), kind=failure.kind)
     return EXIT_REAUTH if failure.kind == "reauth" else EXIT_FAIL
 
 
