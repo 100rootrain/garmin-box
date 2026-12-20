@@ -18,7 +18,9 @@ Mac, a terminal script does the same ([Mac](#mac)).
 - Your Garmin Connect email and password. If two-step verification is on, you
   enter the code during the connection check.
 - A Supabase database connection string. Both a URI (`postgresql://...`) and
-  key=value conninfo (`host=... password=...`) work.
+  key=value conninfo (`host=... password=...`) work. In a URI, write `@`, `/`,
+  and `%` in the password as `%40`, `%2F`, and `%25`; in conninfo, leave them as
+  they are.
   [Find your connection string](https://supabase.com/docs/guides/database/connecting-to-postgres)
 - A GitHub token with only the gist scope
   ([create](https://github.com/settings/tokens/new?scopes=gist&description=garmin-box))

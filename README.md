@@ -10,7 +10,7 @@ Garmin Connect의 운동 기록을 Supabase에 저장하고, 연간·누적 통�
 
 - Windows 10/11 64비트 PC 또는 macOS 11 이상 Mac, 인터넷 연결. Python·Git은 설치하지 않아도 됩니다.
 - Garmin Connect 이메일과 비밀번호. 2단계 인증을 쓰면 연결 확인 때 인증 코드를 입력합니다.
-- Supabase 데이터베이스 연결 문자열. URI(`postgresql://...`)와 `host=... password=...` 형식 모두 쓸 수 있습니다. [연결 문자열 찾기](https://supabase.com/docs/guides/database/connecting-to-postgres)
+- Supabase 데이터베이스 연결 문자열. URI(`postgresql://...`)와 `host=... password=...` 형식 모두 쓸 수 있습니다. URI 형식에서는 비밀번호의 `@`, `/`, `%`를 `%40`, `%2F`, `%25`로 바꿔야 하고, `host=...` 형식에서는 그대로 씁니다. [연결 문자열 찾기](https://supabase.com/docs/guides/database/connecting-to-postgres)
 - gist 권한만 있는 GitHub 토큰([만들기](https://github.com/settings/tokens/new?scopes=gist&description=garmin-box))과 통계를 표시할 gist([새 gist 만들기](https://gist.github.com/)). gist는 URL 또는 ID로 입력합니다.
 
 아래 1~3은 Windows 안내입니다. Mac은 [Mac에서 쓰기](#mac에서-쓰기)를 보세요.

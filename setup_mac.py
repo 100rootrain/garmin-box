@@ -145,7 +145,7 @@ def show_event(event, result, stdin):
             os.write(stdin.fileno(), (code.strip() + "\n").encode())
 
 
-def run(mode, lock_fd, env={}, prompt=True, timeout=None):
+def run(mode, lock_fd, env={}, prompt=True, skip_garmin=False, timeout=None):
     """잠금을 잡은 상태에서 run_batch.py를 실행해 (종료 코드, 이벤트 이름별 마지막 이벤트)를 돌려준다.
 
     새 세션으로 실행해, 시간 초과·Control+C·터미널 닫기 때 GarminDB CLI 같은 손자 프로세스까지 한 번에 끝낸다.
@@ -154,7 +154,8 @@ def run(mode, lock_fd, env={}, prompt=True, timeout=None):
     status = STATE / "status.json"
     before = status.stat().st_mtime_ns if status.exists() else None
     result = {}
-    args = [sys.executable, "-I", "-X", "utf8", str(RUN_BATCH), mode, *([] if prompt else ["--no-prompt"])]
+    args = [sys.executable, "-I", "-X", "utf8", str(RUN_BATCH), mode,
+            *([] if prompt else ["--no-prompt"]), *(["--skip-garmin"] if skip_garmin else [])]
     with subprocess.Popen(args, env=child_env(env), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
                           errors="replace", start_new_session=True, pass_fds=(lock_fd,)) as process:
         signal.signal(signal.SIGALRM, on_alarm)   # 인증 코드 입력을 기다리는 중에도 끊긴다
@@ -320,14 +321,17 @@ def report(code, result):
 def configure():
     """입력 → 연결 확인 → 저장 → 첫 동기화 → 예약. 연결 확인을 통과하기 전에는 설정을 저장하지 않는다."""
     entered = {}
+    verified = None   # Garmin 로그인을 통과한 이메일·비밀번호. 다른 항목만 고칠 때 다시 로그인하지 않는다(요청 제한)
     try:
         while True:
             collect(entered)
+            login = entered["GARMIN_EMAIL"], entered["GARMIN_PASSWORD"]
             print("\n연결을 확인하는 중입니다.")
             with lock() as held:
                 protect_garmin_dir()   # 확인 중 받는 토큰도 보호
                 keys = ("GARMIN_EMAIL", "GARMIN_PASSWORD", "SUPA_DSN", "GITHUB_TOKEN", "GIST_ID")
-                _, result = run("check", held, env={key: entered[key] for key in keys if entered[key]})
+                _, result = run("check", held, env={key: entered[key] for key in keys if entered[key]}, skip_garmin=login == verified)
+            verified = login if result.get("check_result", {}).get("garmin", {}).get("ok") else None
             if github := show_check(result):
                 break
             print("\n실패한 항목을 고쳐 다시 입력하세요. 그만두려면 Control+C를 누르세요.")

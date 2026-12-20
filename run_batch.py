@@ -19,6 +19,7 @@ import urllib.request
 from contextlib import closing, suppress
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 EXIT_OK, EXIT_FAIL, EXIT_NOT_STARTED, EXIT_REAUTH = 0, 1, 3, 4
 HERE = Path(__file__).resolve().parent
@@ -73,7 +74,7 @@ def read_env_file(path):
 
 
 _SECRET_PATTERNS = (
-    (re.compile(r"(postgres(?:ql)?://[^:/@\s]+:)[^@\s]+@"), r"\1***@"),
+    (re.compile(r"(postgres(?:ql)?://[^:/@\s]+:)\S+@"), r"\1***@"),
     (re.compile(r"(?i)\b(password|passwd|access_token|refresh_token|token|ticket|code)=('[^']*'|[^\s&\"']+)"), r"\1=***"),
     (re.compile(r"(?i)\b(bearer)\s+\S+"), r"\1 ***"),
 )
@@ -92,8 +93,16 @@ def make_redactor(secrets):
     return redact
 
 
+def uri_password(dsn):
+    """postgresql:// 주소에 사용자가 적은 비밀번호(마지막 '@' 앞). libpq는 첫 '@'나 '/'에서 끊어 읽는다."""
+    match = re.match(r"postgres(?:ql)?://[^:/@]*:(.*)@", dsn)
+    return match.group(1) if match else ""
+
+
 def secrets_of(values):
     found = [values.get("SUPA_DSN"), values.get("GITHUB_TOKEN"), os.environ.get("GARMIN_PASSWORD")]
+    password = uri_password(values.get("SUPA_DSN") or "")
+    found += [password, *re.split("[@/]", password)]  # 끊긴 조각이 호스트·포트로 오류에 나온다
     with suppress(Exception):
         found.append(json.loads(GARMIN_CONFIG.read_text(encoding="utf-8"))["credentials"]["password"])
     with suppress(Exception):
@@ -492,8 +501,15 @@ def check_github(token, gist_ref):
 
 def check_postgres(dsn):
     import psycopg
-    with psycopg.connect(dsn, connect_timeout=15) as pg:
-        pg.execute("select 1")
+    try:
+        with psycopg.connect(dsn, connect_timeout=15) as pg:
+            pg.execute("select 1")
+    except psycopg.Error:
+        unescaped = dict.fromkeys(re.findall(r"[@/ ]|%(?![0-9A-Fa-f]{2})", uri_password(dsn)))
+        if not unescaped:
+            raise
+        fixes = ", ".join(f"{'공백' if c == ' ' else c} → {quote(c, safe='')}" for c in unescaped)
+        raise Failure("input", f"연결 문자열의 비밀번호에 있는 특수문자를 바꿔 입력하세요: {fixes} (서버 주소 앞의 @는 그대로 둡니다)") from None
     return {}
 
 
@@ -545,10 +561,13 @@ def configured_db_path():
     return Path.home() / "HealthData" / "DBs" / "garmin_activities.db"
 
 
-def check(values, factory=None):
-    """연결 확인: 테이블·gist를 만들거나 고치지 않는다 (Garmin 확인용 토큰만 저장)."""
+def check(values, factory=None, skip_garmin=False):
+    """연결 확인: 테이블·gist를 만들거나 고치지 않는다 (Garmin 확인용 토큰만 저장).
+
+    skip_garmin: 호출자가 같은 입력으로 방금 통과한 로그인을 반복하지 않는다(요청 제한). 확인용 토큰은 그대로 둔다.
+    """
     result = {
-        "garmin": check_item(lambda: check_garmin(factory)),
+        "garmin": {"ok": True} if skip_garmin else check_item(lambda: check_garmin(factory)),
         "postgres": check_item(lambda: check_postgres(need(values, "SUPA_DSN", "Supabase 연결 문자열"))),
         "github": check_item(lambda: check_github(need(values, "GITHUB_TOKEN", "GitHub 토큰"),
                                                   need(values, "GIST_ID", "Gist URL 또는 ID"))),
@@ -566,6 +585,7 @@ def main(argv=None):
     parser.add_argument("mode", choices=("check", "setup", "sync"))
     parser.add_argument("--await-start", action="store_true")
     parser.add_argument("--no-prompt", action="store_true")
+    parser.add_argument("--skip-garmin", action="store_true")
     args = parser.parse_args(argv)
 
     global REDACT
@@ -577,7 +597,7 @@ def main(argv=None):
         log = Log(state_dir / "logs", REDACT)
         log(f"start {args.mode}")
         if args.mode == "check":
-            return check(values)
+            return check(values, skip_garmin=args.skip_garmin)
         require_config_complete(state_dir)
         summary = sync(args.mode, values, not args.no_prompt, log)
         write_status(state_dir, args.mode, "success", "동기화 완료", **summary)

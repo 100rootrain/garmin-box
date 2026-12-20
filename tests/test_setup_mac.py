@@ -171,6 +171,8 @@ class RunTests(HomeTestCase):
             self.assertIn(text, self.out.getvalue())
         _, events = self.run_fake("emit('done', args=sys.argv[1:])", prompt=False)
         self.assertEqual(events["done"]["args"], ["sync", "--no-prompt"])
+        _, events = self.run_fake("emit('done', args=sys.argv[1:])", mode="check", skip_garmin=True)
+        self.assertEqual(events["done"]["args"], ["check", "--skip-garmin"])
 
     def test_mfa_code_reaches_child(self):
         with mock.patch("builtins.input", return_value="123456"):
@@ -299,11 +301,12 @@ class ScreenTests(HomeTestCase):
     def drive(self, answers, secrets, results, register=None, argv=()):
         """입력과 run() 결과를 차례로 돌려주고 (종료 코드, 출력)을 받는다. 남은 입력이 있으면 실패한다."""
         answers, secrets, results = iter(answers), iter(secrets), iter(results)
-        self.calls = []
+        self.calls, self.skips = [], []
 
-        def run(mode, held, env={}, prompt=True):
+        def run(mode, held, env={}, prompt=True, skip_garmin=False):
             self.calls.append((mode, env, prompt))
-            if mode == "check":
+            self.skips.append(skip_garmin)
+            if mode == "check" and not skip_garmin:
                 run_batch.CHECK_TOKEN.write_text("checked")
             return next(results)
         out = io.StringIO()
@@ -332,6 +335,16 @@ class ScreenTests(HomeTestCase):
         self.assertEqual(run_batch.TOKEN_FILE.read_text(), "checked")
         self.register.assert_called_once_with("07:30")
         self.assertIn("3건", out)
+
+    def test_passed_garmin_login_is_not_repeated_unless_its_inputs_change(self):
+        garmin_bad = {"check_result": {**CHECK_OK["check_result"], "garmin": {"ok": False, "message": "로그인 실패"}}}
+        blank = [""] * 3
+        self.drive([*self.FIRST, *blank, *blank, *blank, *blank, "", "n"],
+                   ["pw", "dsn", "token", *blank, *blank, "new pw", "", "", "pw", "", ""],
+                   [(1, garmin_bad), (1, CHECK_BAD), (1, CHECK_BAD), (1, garmin_bad), (0, CHECK_OK)])
+        # 실패한 로그인은 다시, 통과한 로그인은 건너뛴다. 비밀번호를 바꾸면 다시 확인하고,
+        # 그 확인이 실패하면 토큰도 지워졌으므로 원래 비밀번호로 되돌려도 다시 로그인한다
+        self.assertEqual(self.skips, [False, False, True, False, False])
 
     def test_declining_saves_nothing_and_drops_checked_token(self):
         self.drive([*self.FIRST, "", "n"], ["pw", "dsn", "token"], [(0, CHECK_OK)])
