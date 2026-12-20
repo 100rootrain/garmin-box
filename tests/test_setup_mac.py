@@ -2,10 +2,13 @@
 import io
 import json
 import os
+import signal
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -142,6 +145,148 @@ class LockTests(HomeTestCase):
                 pass
         with setup_mac.lock():
             pass
+
+
+class RunTests(HomeTestCase):
+    """run_batch.py 대역 스크립트를 실제 하위 프로세스로 실행한다."""
+
+    def setUp(self):
+        super().setUp()
+        self.script = self.home / "fake_batch.py"
+        patch = mock.patch.object(setup_mac, "RUN_BATCH", self.script)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def run_fake(self, code, mode="sync", **kwargs):
+        self.script.write_text("import json, os, subprocess, sys, time\n"
+                               "emit = lambda event, **data: print(json.dumps({'event': event, **data}), flush=True)\n" + code, encoding="utf-8")
+        self.out = io.StringIO()
+        with setup_mac.lock() as self.held, redirect_stdout(self.out):
+            return setup_mac.run(mode, self.held, **kwargs)
+
+    def test_collects_events_and_passes_mode(self):
+        code, events = self.run_fake("print('plain')\nprint(123)\nemit('progress', message='진행')\nemit('done', args=sys.argv[1:])")
+        self.assertEqual((code, events["done"]["args"]), (0, ["sync"]))
+        for text in ("plain", "123", "진행"):
+            self.assertIn(text, self.out.getvalue())
+        _, events = self.run_fake("emit('done', args=sys.argv[1:])", prompt=False)
+        self.assertEqual(events["done"]["args"], ["sync", "--no-prompt"])
+
+    def test_mfa_code_reaches_child(self):
+        with mock.patch("builtins.input", return_value="123456"):
+            _, events = self.run_fake("emit('mfa_required')\nemit('done', code=sys.stdin.readline())", mode="check")
+        self.assertEqual(events["done"]["code"], "123456\n")
+
+    def test_child_dying_before_mfa_answer_is_a_plain_failure(self):
+        def answer(_):
+            time.sleep(0.5)   # 그사이 자식이 끝난다
+            return "123456"
+        with mock.patch("builtins.input", side_effect=answer):
+            code, _ = self.run_fake("emit('mfa_required')\nsys.exit(1)", mode="check")
+        self.assertEqual(code, 1)
+
+    def test_shell_secrets_do_not_override_saved_settings(self):
+        shell = {"GITHUB_TOKEN": "shell", "SUPA_DSN": "shell", "GARMIN_PASSWORD": "shell"}
+        with mock.patch.dict(os.environ, shell):
+            _, events = self.run_fake("emit('done', env={k: os.environ.get(k) for k in ('GITHUB_TOKEN', 'SUPA_DSN', 'GARMIN_PASSWORD')})",
+                                      env={"SUPA_DSN": "entered"})
+        self.assertEqual(events["done"]["env"], {"GITHUB_TOKEN": None, "SUPA_DSN": "entered", "GARMIN_PASSWORD": None})
+
+    GRANDCHILD = ("child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                  "open(os.path.join(os.path.dirname(__file__), 'pid'), 'w').write(str(child.pid))\n")
+
+    def assert_grandchild_gone(self):
+        pid = int((self.home / "pid").read_text())
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        os.kill(pid, signal.SIGKILL)
+        self.fail("손자 프로세스가 남아 있습니다")
+
+    def test_timeout_kills_whole_tree_and_records_failure(self):
+        with self.assertRaises(Failure) as caught:
+            self.run_fake(self.GRANDCHILD + "time.sleep(60)", timeout=1)
+        self.assertEqual(caught.exception.kind, "timeout")
+        self.assert_grandchild_gone()
+        self.assertEqual(self.status()["result"], "failed")
+
+    def test_timeout_interrupts_mfa_prompt(self):
+        with mock.patch("builtins.input", side_effect=lambda *_: time.sleep(30)), self.assertRaises(Failure) as caught:
+            self.run_fake("emit('mfa_required')\nsys.stdin.readline()", mode="check", timeout=1)
+        self.assertEqual(caught.exception.kind, "timeout")
+        self.assertFalse((setup_mac.STATE / "status.json").exists())   # 연결 확인은 최근 결과가 아니다
+
+    def test_interrupt_kills_whole_tree_and_records_failure(self):
+        with mock.patch("builtins.input", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_fake(self.GRANDCHILD + "emit('mfa_required')\ntime.sleep(60)", mode="setup")
+        self.assert_grandchild_gone()
+        self.assertEqual((self.status()["result"], self.status()["mode"]), ("failed", "setup"))
+
+    def test_unreported_error_exit_is_recorded_but_reported_one_is_kept(self):
+        run_batch.write_status(setup_mac.STATE, "sync", "success", "이전 성공")
+        code, _ = self.run_fake("sys.exit(1)")
+        self.assertEqual((code, self.status()["result"]), (1, "failed"))
+        path = str(setup_mac.STATE / "status.json")
+        code, _ = self.run_fake(f"open({path!r}, 'w').write(json.dumps({{'result': 'reauth'}}))\nsys.exit(4)")
+        self.assertEqual((code, self.status()["result"]), (4, "reauth"))
+
+    def test_child_keeps_lock_if_parent_dies(self):
+        """부모가 강제 종료돼도 남은 동기화가 끝날 때까지 새 동기화를 시작하지 않는다."""
+        _, events = self.run_fake("emit('done', fds=os.listdir('/dev/fd'))")
+        self.assertIn(str(self.held), events["done"]["fds"])
+
+
+class ScheduleTests(HomeTestCase):
+    def ran(self, now, finished=None, result="success"):
+        if finished:
+            status = setup_mac.STATE / "status.json"
+            status.parent.mkdir(exist_ok=True)
+            status.write_text(json.dumps({"finished_at": datetime.fromisoformat(finished).astimezone().isoformat(), "result": result}))
+        return setup_mac.already_ran("09:10", datetime.fromisoformat(now))
+
+    def test_runs_only_when_latest_due_time_was_missed(self):
+        self.assertFalse(self.ran("2026-12-20T10:00"))                         # 기록 없음
+        self.assertTrue(self.ran("2026-12-20T10:00", "2026-12-20T09:12"))
+        self.assertTrue(self.ran("2026-12-20T10:00", "2026-12-20T09:12", "failed"))   # 로그인할 때마다 재시도하지 않는다
+        self.assertFalse(self.ran("2026-12-20T10:00", "2026-12-19T09:12"))     # 꺼져 있어 놓침
+        self.assertTrue(self.ran("2026-12-20T08:00", "2026-12-19T09:12"))      # 아직 예정 시각 전
+        self.assertFalse(self.ran("2026-12-20T09:10", "2026-12-20T09:05"))     # 예정 시각 직전의 수동 동기화
+
+    def test_future_or_broken_record_does_not_block_runs(self):
+        self.assertFalse(self.ran("2026-12-20T10:00", "2027-12-20T09:12"))
+        for text in ("{broken", "{}", '{"finished_at": "?"}', '{"finished_at": 1}'):
+            (setup_mac.STATE / "status.json").write_text(text)
+            self.assertFalse(self.ran("2026-12-20T10:00"), text)
+
+    def test_plist_runs_installed_script_daily_and_at_login(self):
+        plist = setup_mac.agent_plist("09:10")
+        self.assertEqual((plist["Label"], plist["StartCalendarInterval"], plist["RunAtLoad"]),
+                         ("garmin-box", {"Hour": 9, "Minute": 10}, True))
+        self.assertEqual(plist["ProgramArguments"][0], sys.executable)
+        self.assertEqual(plist["ProgramArguments"][-2:], [str(setup_mac.HERE / "setup_mac.py"), "--scheduled"])
+
+    def test_scheduled_run_waits_for_network_and_never_prompts(self):
+        with mock.patch.object(setup_mac, "wait_for_network") as wait, mock.patch.object(setup_mac, "run", return_value=(4, {})) as run:
+            self.assertEqual(setup_mac.scheduled(), 4)
+        wait.assert_called_once()
+        self.assertEqual((run.call_args.args[0], run.call_args.kwargs["prompt"]), ("sync", False))
+
+    def test_scheduled_run_does_nothing_when_already_ran(self):
+        with mock.patch.object(setup_mac, "already_ran", return_value=True), \
+                mock.patch.object(setup_mac, "wait_for_network") as wait, mock.patch.object(setup_mac, "run") as run:
+            self.assertEqual(setup_mac.scheduled(), 0)
+        wait.assert_not_called()
+        run.assert_not_called()
+
+    def test_register_failure_is_reported(self):
+        failed = mock.Mock(returncode=5, stderr="Bootstrap failed: 5")
+        with mock.patch.object(setup_mac, "launchctl", return_value=failed), mock.patch("time.sleep"), \
+                self.assertRaises(Failure) as caught:
+            setup_mac.register("09:10")
+        self.assertIn("Bootstrap failed", str(caught.exception))
 
 
 if __name__ == "__main__":
