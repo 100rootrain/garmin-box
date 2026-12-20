@@ -94,8 +94,8 @@ def make_redactor(secrets):
 
 
 def uri_password(dsn):
-    """postgresql:// 주소에 사용자가 적은 비밀번호(마지막 '@' 앞). libpq는 첫 '@'나 '/'에서 끊어 읽는다."""
-    match = re.match(r"postgres(?:ql)?://[^:/@]*:(.*)@", dsn)
+    """postgresql:// 주소에 사용자가 적은 비밀번호(쿼리 매개변수를 뺀 마지막 '@' 앞). libpq는 첫 '@'나 '/'에서 끊어 읽는다."""
+    match = re.match(r"postgres(?:ql)?://[^:/@]*:(.*?)@(?:[^/?@]*(?:/[^?@]*)?\?[a-z_]+=.*|[^@]*)$", dsn)
     return match.group(1) if match else ""
 
 

@@ -532,8 +532,14 @@ class PostgresCheckTests(unittest.TestCase):
             for leaked in ("front", "tail"):
                 self.assertNotIn(leaked, result["message"])
 
+    def test_password_ends_at_the_last_at_sign_before_query_parameters(self):
+        for rest, password in (("pw@host:5432/db?application_name=a@b", "pw"), ("pw@host?application_name=a@b/c", "pw"),
+                               ("a@b/c@host:5432/db?application_name=a@b", "a@b/c"), ("p?w@x@host/db", "p?w@x"), ("a@b?c@host/db", "a@b?c")):
+            self.assertEqual(run_batch.uri_password(f"postgresql://postgres.ref:{rest}"), password, rest)
+
     def test_other_failures_keep_the_original_reason(self):
-        for dsn in ("postgresql://postgres:front%40tail@pooler.example.com:5432/postgres", "host=pooler.example.com password=front@tail"):
+        for dsn in ("postgresql://postgres:front%40tail@pooler.example.com:5432/postgres", "host=pooler.example.com password=front@tail",
+                    "postgresql://postgres:front@pooler.example.com:5432/postgres?application_name=garmin@mac"):
             result = self.failure(dsn, "connection refused")
             self.assertEqual((result["kind"], "connection refused" in result["message"]), ("unexpected", True), dsn)
 
