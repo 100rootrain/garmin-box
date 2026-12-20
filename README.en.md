@@ -17,7 +17,9 @@ Mac, a terminal script does the same ([Mac](#mac)).
   Python and Git are not needed.
 - Your Garmin Connect email and password. If two-step verification is on, you
   enter the code during the connection check.
-- A Supabase database connection string. Both a URI (`postgresql://...`) and
+- A Supabase database connection string. In Supabase's **Connect** dialog, choose
+  **Session pooler** (port 5432). Direct connection is IPv6-only and may not be
+  reachable from your network. Both a URI (`postgresql://...`) and
   key=value conninfo (`host=... password=...`) work. In a URI, write `@`, `/`,
   and `%` in the password as `%40`, `%2F`, and `%25`; in conninfo, leave them as
   they are.
