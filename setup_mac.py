@@ -4,10 +4,14 @@
 setup_mac.sh가 설치하고 실행한다. 수집은 run_batch.py를 하위 프로세스로 실행한다.
 인자: 없음(첫 설정 또는 메뉴) / --sync(수동 동기화) / --scheduled(launchd) / --install <소스 폴더>(setup_mac.sh 전용)
 """
+import argparse
 import fcntl
+import getpass
 import json
 import os
 import plistlib
+import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -26,6 +30,7 @@ RUN_BATCH = HERE / "run_batch.py"
 STATE = run_batch.state_directory()
 AGENT = Path.home() / "Library" / "LaunchAgents" / "garmin-box.plist"
 LAUNCHER = Path.home() / "Applications" / "garmin-box.command"
+REAUTH = "Garmin 재인증이 필요합니다. garmin-box를 열어 '2) 설정 변경·재인증'을 고르고 비밀번호는 비워 두세요."
 
 
 @contextmanager
@@ -249,3 +254,202 @@ def register(at):
         time.sleep(0.5)
     AGENT.unlink(missing_ok=True)   # 실패로 알렸는데 다음 로그인 때 등록되지 않게
     raise Failure("schedule", f"자동 실행을 등록하지 못했습니다: {done.stderr.strip()}")
+
+
+def ask(label, default=""):
+    while True:
+        if answer := input(f"{label} [{default}]: " if default else f"{label}: ").strip() or default:
+            return answer
+
+
+def ask_secret(label, hint=""):
+    """hint가 있으면 비워 둘 수 있다(빈 문자열을 돌려준다)."""
+    while True:
+        answer = getpass.getpass(f"{label} (표시 안 됨{', ' + hint if hint else ''}): ")
+        if answer.strip() or hint:
+            return answer
+
+
+def ask_time(default):
+    while True:
+        try:
+            return datetime.strptime(ask("매일 실행 시각 (24시간제)", default), "%H:%M").strftime("%H:%M")
+        except ValueError:
+            print("09:10처럼 입력하세요.")
+
+
+def collect(entered):
+    """entered를 채운다. 다시 물을 때 비우면 방금 입력한 값을, 처음부터 비우면 저장된 값을 쓴다(빈 문자열로 남긴다)."""
+    saved = run_batch.read_env_file(run_batch.ENV_FILE)
+    saved_email = run_batch.saved_email() or ""
+    entered["GARMIN_EMAIL"] = ask("Garmin 이메일", entered.get("GARMIN_EMAIL") or saved_email)
+    same_account = entered["GARMIN_EMAIL"].lower() == saved_email.lower()   # 새 이메일이면 비밀번호도 있어야 한다
+    for key, label, is_saved in (("GARMIN_PASSWORD", "Garmin 비밀번호", same_account),
+                                 ("SUPA_DSN", "Supabase 연결 문자열", saved.get("SUPA_DSN")),
+                                 ("GITHUB_TOKEN", "GitHub 토큰", saved.get("GITHUB_TOKEN"))):
+        before = entered.get(key, "")
+        answer = ask_secret(label, "비우면 방금 입력한 값" if before else "비우면 저장된 값" if is_saved else "")
+        entered[key] = (answer if key == "GARMIN_PASSWORD" else answer.strip()) or before
+    entered["GIST_ID"] = ask("Gist URL 또는 ID", entered.get("GIST_ID") or saved.get("GIST_ID", ""))
+    entered["schedule_time"] = ask_time(entered.get("schedule_time") or load_settings()["schedule_time"])
+
+
+def show_check(result):
+    """연결 확인 결과를 보여 주고, 모두 통과했으면 GitHub 결과를 돌려준다."""
+    found = result.get("check_result")
+    if not found:
+        print(f"✗ {result.get('failed', {}).get('message', '연결 확인을 마치지 못했습니다.')}")
+        return None
+    for key, label in (("garmin", "Garmin"), ("postgres", "Supabase"), ("github", "GitHub")):
+        item = found[key]
+        print(f"✓ {label}: 연결됨" if item["ok"] else f"✗ {label}: {item['message']}")
+    return found["github"] if all(found[key]["ok"] for key in ("garmin", "postgres", "github")) else None
+
+
+def report(code, result):
+    if code == run_batch.EXIT_OK:
+        done = result.get("done", {})
+        print(f"✓ 동기화 완료 · {done.get('activities')}건 · {done.get('gist_url')}")
+    elif code == run_batch.EXIT_REAUTH:
+        print(f"✗ {REAUTH}")
+    else:
+        print(f"✗ {result.get('failed', {}).get('message', f'작업이 실패했습니다(종료 코드 {code}).')}")
+    return code
+
+
+def configure():
+    """입력 → 연결 확인 → 저장 → 첫 동기화 → 예약. 연결 확인을 통과하기 전에는 설정을 저장하지 않는다."""
+    entered = {}
+    try:
+        while True:
+            collect(entered)
+            print("\n연결을 확인하는 중입니다.")
+            with lock() as held:
+                protect_garmin_dir()   # 확인 중 받는 토큰도 보호
+                keys = ("GARMIN_EMAIL", "GARMIN_PASSWORD", "SUPA_DSN", "GITHUB_TOKEN", "GIST_ID")
+                _, result = run("check", held, env={key: entered[key] for key in keys if entered[key]})
+            if github := show_check(result):
+                break
+            print("\n실패한 항목을 고쳐 다시 입력하세요. 그만두려면 Control+C를 누르세요.")
+        saved_file = run_batch.read_env_file(run_batch.ENV_FILE).get("GIST_FILENAME")
+        print(f"\n{github['login']}의 {'공개' if github['public'] else '비공개'} gist · 현재 파일: {', '.join(github['files'])}")
+        entered["GIST_FILENAME"] = ask("갱신할 gist 파일", saved_file or "garmin-stats")
+        if input("설정을 저장하고 첫 동기화를 시작할까요? [Y/n]: ").strip().lower() in ("n", "no"):
+            print("저장하지 않았습니다.")
+            return 1
+        with lock() as held:
+            save_all(entered, github["gist_id"])
+            print("\n첫 동기화를 시작합니다. 기록이 많으면 오래 걸릴 수 있습니다.")
+            code = report(*run("setup", held))
+    finally:
+        run_batch.CHECK_TOKEN.unlink(missing_ok=True)   # 저장하지 않은 확인 결과는 버린다
+    if code != run_batch.EXIT_OK:
+        print("설정은 저장했습니다. 원인을 고친 뒤 garmin-box를 다시 열어 '2) 설정 변경·재인증'을 진행하세요.")
+        return code
+    return enable_schedule()
+
+
+def enable_schedule():
+    at = load_settings()["schedule_time"]
+    try:
+        register(at)
+    except (Failure, OSError) as error:
+        print(f"✗ {error}\n동기화 설정은 그대로입니다. garmin-box를 다시 열어 '3) 자동 실행 등록'을 고르세요.")
+        return 1
+    print(f"✓ 매일 {at} 자동 실행 등록 (로그인되어 있을 때 실행)")
+    return 0
+
+
+def sync_now(prompt=True):
+    with lock() as held:
+        return report(*run("sync", held, prompt=prompt))
+
+
+def show_summary():
+    print("\ngarmin-box")
+    status = read_json(STATE / "status.json")
+    if status:
+        label = {"success": "성공", "reauth": "재인증 필요"}.get(status.get("result"), "실패")
+        count = f" · {status['activities']}건" if "activities" in status else ""
+        print(f"최근 동기화({status.get('finished_at')}): {label}{count}")
+        if label != "성공":
+            print(f"  {REAUTH if status.get('result') == 'reauth' else status.get('message')}")
+        for warning in status.get("warnings", []):
+            print(f"  경고: {warning}")
+    print(f"자동 실행: {'매일 ' + load_settings()['schedule_time'] if registered() else '등록되어 있지 않음'}")
+
+
+def menu():
+    if not load_settings()["config_complete"]:
+        return configure()
+    while True:
+        show_summary()
+        print("\n1) 지금 동기화\n2) 설정 변경·재인증\n3) 자동 실행 등록·시각 변경\n4) 자동 실행 해제")
+        choice = input("번호 (종료하려면 Enter): ").strip()
+        try:
+            if not choice:
+                return 0
+            elif choice == "1":
+                sync_now()
+            elif choice == "2":
+                configure()
+            elif choice == "3":
+                save_settings(schedule_time=ask_time(load_settings()["schedule_time"]))
+                enable_schedule()
+            elif choice == "4":
+                unregister()
+                print("✓ 자동 실행을 해제했습니다.")
+        except (Failure, OSError) as error:
+            print(f"✗ {error}")
+
+
+def install(source):
+    """setup_mac.sh가 준비한 runtime.new와 앱 파일을 배치하고, 설치된 위치에서 다시 실행한다."""
+    runtime, new, old, app = (STATE / name for name in ("runtime", "runtime.new", "runtime.old", "app"))
+    with lock():   # 동기화 중인 파일을 바꾸지 않는다
+        if new.exists():
+            shutil.rmtree(old, ignore_errors=True)
+            if runtime.exists():
+                runtime.rename(old)
+            new.rename(runtime)
+            shutil.rmtree(old, ignore_errors=True)
+        app.mkdir(exist_ok=True)
+        for name in ("setup_mac.py", "run_batch.py", "sync_supa.py", "update_gist.py", "schema.sql"):
+            shutil.copy(source / name, app / name)
+        command = [str(runtime / "python" / "bin" / "python3"), *COMMAND[1:-1], str(app / "setup_mac.py")]
+        LAUNCHER.parent.mkdir(parents=True, exist_ok=True)
+        write_private(LAUNCHER, f"#!/bin/bash\nexec {shlex.join(command)}\n")
+        LAUNCHER.chmod(0o700)
+    os.execv(command[0], command)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--sync", action="store_true")
+    modes.add_argument("--scheduled", action="store_true")
+    modes.add_argument("--install", type=Path)
+    args = parser.parse_args(argv)
+    os.umask(0o077)   # GarminDB가 새로 쓰는 토큰·기록·로그도 본인만 읽는다
+    for number in (signal.SIGTERM, signal.SIGHUP):   # 로그아웃·터미널 닫기: run()이 하위 프로세스를 정리하고 끝낸다
+        signal.signal(number, lambda received, _: sys.exit(128 + received))
+    try:
+        if args.install:
+            return install(args.install)
+        if args.scheduled:
+            return scheduled()
+        if args.sync:
+            return sync_now(prompt=False)
+        # 창마다 확인한 토큰이 같은 확인용 파일을 덮어쓰지 않게 설정 화면은 하나만 연다
+        with lock("setup.lock", "garmin-box 설정이 다른 창에서 이미 열려 있습니다."):
+            return menu()
+    except (Failure, OSError) as error:
+        print(f"✗ {error}", file=sys.stderr)
+        return 1
+    except (KeyboardInterrupt, EOFError):
+        print("\n중단했습니다.")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

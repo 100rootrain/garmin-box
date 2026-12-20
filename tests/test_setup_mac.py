@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
@@ -287,6 +287,135 @@ class ScheduleTests(HomeTestCase):
                 self.assertRaises(Failure) as caught:
             setup_mac.register("09:10")
         self.assertIn("Bootstrap failed", str(caught.exception))
+
+
+GITHUB = {"ok": True, "login": "me", "gist_id": "abcdef1", "public": True, "files": ["garmin-stats", "other"], "url": "https://gist.github.com/me/abcdef1"}
+CHECK_OK = {"check_result": {"garmin": {"ok": True, "name": "Me"}, "postgres": {"ok": True}, "github": GITHUB}}
+CHECK_BAD = {"check_result": {**CHECK_OK["check_result"], "postgres": {"ok": False, "message": "연결 실패"}}}
+DONE = {"done": {"activities": 3, "gist_url": "https://gist.github.com/abcdef1"}}
+
+
+class ScreenTests(HomeTestCase):
+    def drive(self, answers, secrets, results, register=None, argv=()):
+        """입력과 run() 결과를 차례로 돌려주고 (종료 코드, 출력)을 받는다. 남은 입력이 있으면 실패한다."""
+        answers, secrets, results = iter(answers), iter(secrets), iter(results)
+        self.calls = []
+
+        def run(mode, held, env={}, prompt=True):
+            self.calls.append((mode, env, prompt))
+            if mode == "check":
+                run_batch.CHECK_TOKEN.write_text("checked")
+            return next(results)
+        out = io.StringIO()
+        with mock.patch("builtins.input", side_effect=lambda *_: next(answers)), \
+                mock.patch("getpass.getpass", side_effect=lambda *_: next(secrets)), \
+                mock.patch.object(setup_mac, "run", run), mock.patch.object(setup_mac, "registered", return_value=False), \
+                mock.patch.object(setup_mac, "register", side_effect=register) as self.register, \
+                redirect_stdout(out), redirect_stderr(out):
+            code = setup_mac.main(list(argv))
+        self.assertEqual([*answers, *secrets, *results], [])
+        return code, out.getvalue()
+
+    FIRST = ["me@example.com", "abcdef1", "7:30"]
+
+    def test_first_setup_retries_failed_check_then_saves_syncs_and_schedules(self):
+        code, out = self.drive([*self.FIRST, "", "", "", "", ""], ["pw ", "dsn", "token", "", " new dsn ", ""],
+                               [(1, CHECK_BAD), (0, CHECK_OK), (0, DONE)])
+        self.assertEqual(code, 0)
+        self.assertIn("연결 실패", out)
+        self.assertEqual([call[0] for call in self.calls], ["check", "check", "setup"])
+        # 비운 값은 방금 입력한 값, 비밀번호의 공백은 그대로 둔다
+        self.assertEqual(self.calls[1][1], {"GARMIN_EMAIL": "me@example.com", "GARMIN_PASSWORD": "pw ", "SUPA_DSN": "new dsn",
+                                            "GITHUB_TOKEN": "token", "GIST_ID": "abcdef1"})
+        self.assertEqual(self.calls[2][1], {})   # setup은 저장한 값을 읽는다
+        self.assertEqual(run_batch.read_env_file(run_batch.ENV_FILE)["GIST_FILENAME"], "garmin-stats")
+        self.assertEqual(run_batch.TOKEN_FILE.read_text(), "checked")
+        self.register.assert_called_once_with("07:30")
+        self.assertIn("3건", out)
+
+    def test_declining_saves_nothing_and_drops_checked_token(self):
+        self.drive([*self.FIRST, "", "n"], ["pw", "dsn", "token"], [(0, CHECK_OK)])
+        self.assertFalse(run_batch.CHECK_TOKEN.exists() or run_batch.GARMIN_CONFIG.exists() or run_batch.ENV_FILE.exists())
+        self.register.assert_not_called()
+
+    def test_required_and_invalid_inputs_are_asked_again(self):
+        self.drive(["", "me@example.com", "abcdef1", "25:00", "아홉시", "09:10", "", "n"], ["", "pw", "", "dsn", "token"], [(0, CHECK_OK)])
+
+    def test_failed_first_sync_is_not_scheduled(self):
+        code, out = self.drive([*self.FIRST, "", ""], ["pw", "dsn", "token"],
+                               [(0, CHECK_OK), (1, {"failed": {"kind": "rate_limit", "message": "요청 제한"}})])
+        self.assertEqual(code, 1)
+        self.assertIn("요청 제한", out)
+        self.register.assert_not_called()
+
+    def test_schedule_failure_is_separate_from_sync_success(self):
+        code, out = self.drive([*self.FIRST, "", ""], ["pw", "dsn", "token"], [(0, CHECK_OK), (0, DONE)],
+                               register=Failure("schedule", "launchd 오류"))
+        self.assertEqual(code, 1)
+        self.assertIn("3건", out)
+        self.assertIn("launchd 오류", out)
+
+    def configured(self):
+        run_batch.GARMINDB_DIR.mkdir(exist_ok=True)
+        setup_mac.save_all(entered(), "abcdef1")
+
+    def test_reauth_with_blank_password_uses_saved_account(self):
+        self.configured()
+        run_batch.write_status(setup_mac.STATE, "sync", "reauth", run_batch.REAUTH_MESSAGE)
+        code, out = self.drive(["2", "", "", "", "", "", ""], ["", "", ""], [(0, CHECK_OK), (0, DONE)])
+        self.assertIn("재인증", out)
+        self.assertEqual(self.calls[0][1], {"GARMIN_EMAIL": "me@example.com", "GIST_ID": "abcdef1"})
+        self.assertEqual(run_batch.read_env_file(run_batch.ENV_FILE)["GITHUB_TOKEN"], "ghp_x")
+
+    def test_new_email_requires_password(self):
+        self.configured()
+        self.drive(["2", "other@example.com", "", "", "", "n", ""], ["", "new pw", "", ""], [(0, CHECK_OK)])
+        self.assertEqual(self.calls[0][1]["GARMIN_PASSWORD"], "new pw")
+
+    def test_menu_syncs_and_changes_schedule(self):
+        self.configured()
+        code, out = self.drive(["1", "3", "21:05", "9", ""], [], [(0, DONE)])
+        self.assertEqual((code, self.calls), (0, [("sync", {}, True)]))
+        self.register.assert_called_once_with("21:05")
+        self.assertEqual(setup_mac.load_settings(), {"schedule_time": "21:05", "config_complete": True})
+
+    def test_sync_argument_never_prompts(self):
+        self.configured()
+        code, out = self.drive([], [], [(4, {})], argv=["--sync"])
+        self.assertEqual((code, self.calls), (4, [("sync", {}, False)]))
+        self.assertIn("재인증", out)
+
+    def test_second_window_is_refused(self):
+        with setup_mac.lock("setup.lock"):
+            code, out = self.drive([], [], [])
+        self.assertEqual(code, 1)
+        self.assertIn("열려", out)
+
+    def test_closed_input_stops_without_traceback(self):
+        with mock.patch("builtins.input", side_effect=EOFError), redirect_stdout(io.StringIO()):
+            self.assertEqual(setup_mac.main([]), 130)
+
+
+class InstallTests(HomeTestCase):
+    def test_install_swaps_runtime_copies_app_and_restarts_from_there(self):
+        for name, text in (("runtime", "old"), ("runtime.new", "new")):
+            (setup_mac.STATE / name).mkdir(parents=True)
+            (setup_mac.STATE / name / "marker").write_text(text)
+        with mock.patch("os.execv") as execv:
+            setup_mac.main(["--install", str(setup_mac.HERE)])
+        self.assertEqual((setup_mac.STATE / "runtime" / "marker").read_text(), "new")
+        self.assertEqual(sorted(p.name for p in setup_mac.STATE.iterdir()), ["app", "runtime", "sync.lock"])
+        self.assertEqual(sorted(p.name for p in (setup_mac.STATE / "app").iterdir()),
+                         ["run_batch.py", "schema.sql", "setup_mac.py", "sync_supa.py", "update_gist.py"])
+        python = str(setup_mac.STATE / "runtime" / "python" / "bin" / "python3")
+        self.assertEqual((execv.call_args.args[0], execv.call_args.args[1][-1]), (python, str(setup_mac.STATE / "app" / "setup_mac.py")))
+        self.assertEqual(mode(setup_mac.LAUNCHER), 0o700)
+        self.assertIn(python, setup_mac.LAUNCHER.read_text())
+
+    def test_install_waits_for_running_sync(self):
+        with setup_mac.lock(), mock.patch("os.execv") as execv, redirect_stderr(io.StringIO()):
+            self.assertEqual(setup_mac.main(["--install", str(setup_mac.HERE)]), 1)
+        execv.assert_not_called()
 
 
 if __name__ == "__main__":
