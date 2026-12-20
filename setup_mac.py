@@ -2,7 +2,7 @@
 """Mac에서 GarminBox.exe의 역할(설정 입력·저장, 동기화, 매일 자동 실행)을 터미널과 launchd로 한다.
 
 setup_mac.sh가 설치하고 실행한다. 수집은 run_batch.py를 하위 프로세스로 실행한다.
-인자: 없음(첫 설정 또는 메뉴) / --sync(수동 동기화) / --scheduled(launchd) / --install <소스 폴더>(setup_mac.sh 전용)
+인자: 없음(첫 설정 또는 메뉴) / --sync(수동 동기화) / --scheduled(launchd) / --install <소스 폴더> [새 런타임](setup_mac.sh 전용)
 """
 import argparse
 import fcntl
@@ -410,23 +410,27 @@ def menu():
             print(f"✗ {error}")
 
 
-def install(source):
-    """setup_mac.sh가 준비한 runtime.new와 앱 파일을 배치하고, 설치된 위치에서 다시 실행한다."""
-    runtime, new, old, app = (STATE / name for name in ("runtime", "runtime.new", "runtime.old", "app"))
-    with lock():   # 동기화 중인 파일을 바꾸지 않는다
-        if new.exists():
-            shutil.rmtree(old, ignore_errors=True)
-            if runtime.exists():
-                runtime.rename(old)
-            new.rename(runtime)
-            shutil.rmtree(old, ignore_errors=True)
-        app.mkdir(exist_ok=True)
-        for name in ("setup_mac.py", "run_batch.py", "sync_supa.py", "update_gist.py", "schema.sql"):
-            shutil.copy(source / name, app / name)
-        command = [str(runtime / "python" / "bin" / "python3"), *COMMAND[1:-1], str(app / "setup_mac.py")]
-        LAUNCHER.parent.mkdir(parents=True, exist_ok=True)
-        write_private(LAUNCHER, f"#!/bin/bash\nexec {shlex.join(command)}\n")
-        LAUNCHER.chmod(0o700)
+def install(source, new=None):
+    """setup_mac.sh가 준비한 새 런타임(있으면)과 앱 파일을 배치하고, 설치된 위치에서 다시 실행한다."""
+    runtime, old, app = (STATE / name for name in ("runtime", "runtime.old", "app"))
+    try:
+        with lock():   # 동기화 중인 파일을 바꾸지 않는다
+            if new:
+                shutil.rmtree(old, ignore_errors=True)
+                if runtime.exists():
+                    runtime.rename(old)
+                new.rename(runtime)
+                shutil.rmtree(old, ignore_errors=True)
+            app.mkdir(exist_ok=True)
+            for name in ("setup_mac.py", "run_batch.py", "sync_supa.py", "update_gist.py", "schema.sql"):
+                shutil.copy(source / name, app / name)
+            command = [str(runtime / "python" / "bin" / "python3"), *COMMAND[1:-1], str(app / "setup_mac.py")]
+            LAUNCHER.parent.mkdir(parents=True, exist_ok=True)
+            write_private(LAUNCHER, f"#!/bin/bash\nexec {shlex.join(command)}\n")
+            LAUNCHER.chmod(0o700)
+    finally:
+        if new:
+            shutil.rmtree(new, ignore_errors=True)   # 배치하지 못한 런타임을 남기지 않는다. 배치했으면 이 경로는 이미 없다
     os.execv(command[0], command)
 
 
@@ -435,14 +439,14 @@ def main(argv=None):
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--sync", action="store_true")
     modes.add_argument("--scheduled", action="store_true")
-    modes.add_argument("--install", type=Path)
+    modes.add_argument("--install", type=Path, nargs="+")
     args = parser.parse_args(argv)
     os.umask(0o077)   # GarminDB가 새로 쓰는 토큰·기록·로그도 본인만 읽는다
     for number in (signal.SIGTERM, signal.SIGHUP):   # 로그아웃·터미널 닫기: run()이 하위 프로세스를 정리하고 끝낸다
         signal.signal(number, lambda received, _: sys.exit(128 + received))
     try:
         if args.install:
-            return install(args.install)
+            return install(*args.install)
         if args.scheduled:
             return scheduled()
         if args.sync:

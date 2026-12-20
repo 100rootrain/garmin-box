@@ -3,6 +3,7 @@ import io
 import json
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -417,13 +418,47 @@ class ScreenTests(HomeTestCase):
             self.assertEqual(setup_mac.main([]), 130)
 
 
+# curl·shasum·내려받은 Python의 대역. 첫 번째 설치는 패키지 설치 중에 두 번째 설치가 끝날 때까지 기다린다.
+FAKE_CURL = """#!/bin/bash
+while [[ $1 != -o ]]; do shift; done
+tar -czf "$2" -C "$HOME/package" python
+"""
+FAKE_PYTHON = """#!/bin/bash
+if [[ $* == *" install "* ]] && mkdir "$HOME/first" 2>/dev/null; then
+    until [[ -e $HOME/second-done ]]; do sleep 0.05; done
+fi
+[[ $* != *--install* ]] || echo "${@: -1}" >> "$HOME/installed"
+"""
+
+
 class InstallTests(HomeTestCase):
+    def test_concurrent_installs_do_not_delete_each_other(self):
+        python = self.home / "package" / "python" / "bin" / "python3"
+        for path, text in ((self.home / "bin" / "curl", FAKE_CURL), (self.home / "bin" / "shasum", "#!/bin/bash\necho x\n"), (python, FAKE_PYTHON)):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            path.chmod(0o700)
+        command = ["/bin/bash", str(setup_mac.HERE / "setup_mac.sh")]
+        env = {"HOME": str(self.home), "PATH": f"{self.home / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin"}
+        with subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as first:
+            until = time.monotonic() + 10
+            while not (self.home / "first").exists() and time.monotonic() < until:
+                time.sleep(0.05)
+            second = subprocess.run(command, env=env, capture_output=True, text=True, timeout=20)
+            (self.home / "second-done").touch()
+            error = first.communicate(timeout=20)[1]
+        self.assertEqual((first.returncode, second.returncode), (0, 0), error + second.stderr)
+        runtimes = (self.home / "installed").read_text().splitlines()
+        self.assertEqual(len(set(runtimes)), 2)
+        for runtime in runtimes:
+            self.assertEqual(sorted(p.name for p in Path(runtime).iterdir()), ["marker", "python"])
+
     def test_install_swaps_runtime_copies_app_and_restarts_from_there(self):
-        for name, text in (("runtime", "old"), ("runtime.new", "new")):
+        for name, text in (("runtime", "old"), ("runtime.new.abc", "new")):
             (setup_mac.STATE / name).mkdir(parents=True)
             (setup_mac.STATE / name / "marker").write_text(text)
         with mock.patch("os.execv") as execv:
-            setup_mac.main(["--install", str(setup_mac.HERE)])
+            setup_mac.main(["--install", str(setup_mac.HERE), str(setup_mac.STATE / "runtime.new.abc")])
         self.assertEqual((setup_mac.STATE / "runtime" / "marker").read_text(), "new")
         self.assertEqual(sorted(p.name for p in setup_mac.STATE.iterdir()), ["app", "runtime", "sync.lock"])
         self.assertEqual(sorted(p.name for p in (setup_mac.STATE / "app").iterdir()),
@@ -433,10 +468,13 @@ class InstallTests(HomeTestCase):
         self.assertEqual(mode(setup_mac.LAUNCHER), 0o700)
         self.assertIn(python, setup_mac.LAUNCHER.read_text())
 
-    def test_install_waits_for_running_sync(self):
+    def test_install_is_refused_during_sync_and_discards_its_runtime(self):
+        new = setup_mac.STATE / "runtime.new.abc"
+        new.mkdir(parents=True)
         with setup_mac.lock(), mock.patch("os.execv") as execv, redirect_stderr(io.StringIO()):
-            self.assertEqual(setup_mac.main(["--install", str(setup_mac.HERE)]), 1)
+            self.assertEqual(setup_mac.main(["--install", str(setup_mac.HERE), str(new)]), 1)
         execv.assert_not_called()
+        self.assertFalse(new.exists())
 
 
 if __name__ == "__main__":
