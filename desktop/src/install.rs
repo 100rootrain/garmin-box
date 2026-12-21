@@ -1,0 +1,255 @@
+//! 실행 파일에 넣어 둔 Python 런타임 묶음을 상태 폴더에 풀고, 예약이 실행할 고정 위치에 자신을 복사한다.
+//! 작업 잠금을 잡은 상태에서 부른다 (동기화 중인 코드를 덮어쓰지 않게).
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::paths::Paths;
+
+/// build/build-runtime.ps1이 만든 묶음과 SHA-256. 묶음 없이 빌드했으면 None.
+pub fn payload() -> Option<(&'static [u8], &'static str)> {
+    #[cfg(payload)]
+    return Some((
+        include_bytes!(env!("GARMIN_BOX_PAYLOAD")),
+        include_str!(env!("GARMIN_BOX_PAYLOAD_SHA")).trim_ascii(),
+    ));
+    #[cfg(not(payload))]
+    None
+}
+
+const MARKER: &str = "payload.sha256";
+
+/// 런타임 표식이 이 묶음의 해시와 같으면 풀지 않는다.
+pub fn is_current(runtime: &Path, sha256: &str) -> bool {
+    fs::read_to_string(runtime.join(MARKER)).is_ok_and(|marker| marker.trim() == sha256)
+}
+
+/// 해시를 확인한 뒤 runtime.new에 풀고 runtime과 맞바꾼다. 표식은 마지막에 쓴다: 중간에 끊기면 다음 실행에서 다시 푼다.
+pub fn extract_runtime(
+    archive: &[u8],
+    expected_sha256: &str,
+    runtime: &Path,
+) -> Result<(), String> {
+    use sha2::Digest;
+    let actual: String = sha2::Sha256::digest(archive)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if actual != expected_sha256 {
+        return Err("Python 번들 무결성 확인에 실패했습니다. 프로그램을 다시 내려받으세요.".into());
+    }
+    let next = sibling(runtime, "new");
+    let old = sibling(runtime, "old");
+    let result = (|| {
+        remove_dir(&next)?;
+        let mut unpacked = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+        unpacked.set_preserve_permissions(true);
+        unpacked.unpack(&next)?;
+        remove_dir(&old)?;
+        if runtime.exists() {
+            fs::rename(runtime, &old)?;
+        }
+        fs::rename(&next, runtime)?;
+        fs::write(runtime.join(MARKER), expected_sha256)?;
+        remove_dir(&old)
+    })();
+    let _ = remove_dir(&next); // 실패했으면 반쯤 푼 폴더를 남기지 않는다. 성공했으면 이미 없다
+    result.map_err(|error: io::Error| format!("Python 번들을 풀지 못했습니다: {error}"))
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{suffix}"));
+    path.with_file_name(name)
+}
+
+fn remove_dir(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// 내려받은 곳(다운로드 폴더, dmg)에서 열어도 예약이 깨지지 않게 실행 파일을 고정 위치에 복사한다.
+pub fn copy_self(paths: &Paths) -> Result<(), String> {
+    let target = paths.exe();
+    let running = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|error| error.to_string())?;
+    if fs::canonicalize(&target).is_ok_and(|installed| installed == running) {
+        return Ok(());
+    }
+    let next = sibling(&target, "new");
+    fs::create_dir_all(paths.state())
+        .and_then(|()| fs::copy(&running, &next))
+        .and_then(|_| fs::rename(&next, &target))
+        .map_err(|error| {
+            let _ = fs::remove_file(&next);
+            format!("설치된 garmin-box가 열려 있어 바꾸지 못했습니다. 열린 창을 닫고 다시 실행하세요. ({error})")
+        })
+}
+
+pub fn deploy(paths: &Paths) -> Result<(), String> {
+    deploy_with(paths, payload())
+}
+
+pub fn deploy_with(paths: &Paths, payload: Option<(&[u8], &str)>) -> Result<(), String> {
+    let (archive, sha256) = payload.ok_or(
+        "이 빌드에는 Python 번들이 없습니다. build/release.ps1로 만든 실행 파일을 쓰세요.",
+    )?;
+    if !is_current(&paths.runtime(), sha256) {
+        extract_runtime(archive, sha256, &paths.runtime())?;
+    }
+    copy_self(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// python/bin/python3.13(실행 권한), python/bin/python3 → python3.13 링크, app/run_batch.py
+    fn archive() -> (Vec<u8>, String) {
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let mut add = |path: &str, mode: u32, body: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(mode);
+            header.set_cksum();
+            builder.append_data(&mut header, path, body).unwrap();
+        };
+        add("python/bin/python3.13", 0o755, b"#!/bin/sh\n");
+        add("app/run_batch.py", 0o644, b"print('new')\n");
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        link.set_mode(0o777);
+        builder
+            .append_link(&mut link, "python/bin/python3", "python3.13")
+            .unwrap();
+        let bytes = builder.into_inner().unwrap().finish().unwrap();
+        let sha = sha256_hex(&bytes);
+        (bytes, sha)
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn old_runtime(root: &Path) -> std::path::PathBuf {
+        let runtime = root.join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(runtime.join("old.txt"), "old").unwrap();
+        fs::write(runtime.join("payload.sha256"), "old-sha").unwrap();
+        runtime
+    }
+
+    fn leftovers(root: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn wrong_hash_changes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = old_runtime(root.path());
+        let (bytes, _) = archive();
+        let error = extract_runtime(&bytes, &"0".repeat(64), &runtime).unwrap_err();
+        assert_eq!(
+            error,
+            "Python 번들 무결성 확인에 실패했습니다. 프로그램을 다시 내려받으세요."
+        );
+        assert_eq!(fs::read_to_string(runtime.join("old.txt")).unwrap(), "old");
+        assert_eq!(leftovers(root.path()), ["runtime"]);
+    }
+
+    #[test]
+    fn extracts_then_marks_current() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = old_runtime(root.path());
+        let (bytes, sha) = archive();
+        assert!(!is_current(&runtime, &sha));
+        extract_runtime(&bytes, &sha, &runtime).unwrap();
+        assert!(is_current(&runtime, &sha));
+        assert!(!runtime.join("old.txt").exists());
+        assert_eq!(
+            fs::read_to_string(runtime.join("app/run_batch.py")).unwrap(),
+            "print('new')\n"
+        );
+        assert_eq!(leftovers(root.path()), ["runtime"]); // runtime.new·runtime.old가 남지 않는다
+    }
+
+    #[test]
+    fn runtime_without_marker_is_not_current() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        assert!(!is_current(&runtime, "abc"));
+        assert!(!is_current(&root.path().join("missing"), "abc"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_exec_bit_survive() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("runtime");
+        let (bytes, sha) = archive();
+        extract_runtime(&bytes, &sha, &runtime).unwrap();
+        let link = runtime.join("python/bin/python3");
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("python3.13"));
+        assert_eq!(
+            fs::metadata(&link).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[test]
+    fn copy_self_installs_running_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(root.path(), &root.path().join("state"));
+        copy_self(&paths).unwrap();
+        let running = fs::read(std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(fs::read(paths.exe()).unwrap(), running);
+        assert!(
+            !paths
+                .state()
+                .join(format!(
+                    "{}.new",
+                    paths.exe().file_name().unwrap().to_string_lossy()
+                ))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn deploy_without_payload_says_so() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(root.path(), &root.path().join("state"));
+        assert_eq!(
+            deploy_with(&paths, None).unwrap_err(),
+            "이 빌드에는 Python 번들이 없습니다. build/release.ps1로 만든 실행 파일을 쓰세요."
+        );
+    }
+
+    #[test]
+    fn deploy_extracts_and_installs() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(root.path(), &root.path().join("state"));
+        let (bytes, sha) = archive();
+        deploy_with(&paths, Some((&bytes, &sha))).unwrap();
+        assert!(is_current(&paths.runtime(), &sha));
+        assert!(paths.exe().is_file());
+    }
+}
