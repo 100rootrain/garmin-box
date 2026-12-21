@@ -120,7 +120,8 @@ pub fn preflight(paths: &Paths) -> Option<String> {
             state.display()
         ));
     }
-    let probe = state.join(".write-check");
+    // 실행마다 다른 이름: 동시에 연 다른 실행이 같은 파일을 먼저 지워 이 검사가 실패하지 않게
+    let probe = state.join(format!(".write-check-{}", std::process::id()));
     let written = std::fs::create_dir_all(&state)
         .and_then(|()| std::fs::write(&probe, ""))
         .and_then(|()| std::fs::remove_file(&probe));
@@ -199,5 +200,14 @@ mod tests {
             "{message}"
         );
         assert!(preflight(&Paths::under(root.path(), &root.path().join("ok"))).is_none());
+    }
+
+    /// 동시에 연 다른 실행의 검사 파일(예전 고정 이름 .write-check)이 있거나 먼저 지워져도 이 검사는 실패하지 않는다
+    #[test]
+    fn preflight_ignores_another_runs_probe() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        std::fs::create_dir_all(state.join(".write-check")).unwrap(); // 지울 수 없는 자리
+        assert_eq!(preflight(&Paths::under(root.path(), &state)), None);
     }
 }

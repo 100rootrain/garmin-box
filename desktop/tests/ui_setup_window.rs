@@ -823,3 +823,33 @@ fn second_window_is_refused() {
         Some("garmin-box 설정 창이 이미 열려 있습니다.")
     );
 }
+
+/// 설치 폴더에 쓸 수 없어도 창은 열린다(창이 문제를 알린다). Windows 뮤텍스는 폴더와 상관없이 잡고, Mac은 잠금 파일을 못 만들어 잠금 없이 연다
+#[test]
+fn window_opens_when_folder_is_unwritable() {
+    let _serial = serial();
+    let root = tempfile::tempdir().unwrap();
+    let blocked = root.path().join("state");
+    fs::write(&blocked, "").unwrap(); // 폴더 자리에 파일
+    let paths = Paths::under(&root.path().join("home"), &blocked);
+    let held = garmin_box::ui::window_lock(&paths).unwrap();
+    assert_eq!(held.is_some(), cfg!(windows));
+}
+
+/// 쓰기 검사가 실패해도 다른 창이 열려 있으면 두 번째 창을 열지 않는다(잠금을 검사보다 먼저 잡는다)
+#[cfg(windows)]
+#[test]
+fn second_window_is_refused_even_when_folder_check_fails() {
+    let _serial = serial();
+    let root = tempfile::tempdir().unwrap();
+    let blocked = root.path().join("state");
+    fs::write(&blocked, "").unwrap();
+    let paths = Paths::under(&root.path().join("home"), &blocked);
+    let _open = AppLock::try_acquire(&paths, LockName::Window)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        garmin_box::ui::window_lock(&paths).err().as_deref(),
+        Some("garmin-box 설정 창이 이미 열려 있습니다.")
+    );
+}

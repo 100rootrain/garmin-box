@@ -25,20 +25,20 @@ pub fn init(cx: &mut App) {
 }
 
 /// 설정 창은 하나만 연다. 두 창이 같은 입력·확인용 토큰을 두고 다투지 않게 한다.
-pub fn window_lock(paths: &Paths) -> Result<AppLock, String> {
+/// 쓰기 검사(preflight)보다 먼저 잡는다: 검사가 잠깐 실패해도 잠금 없는 창이 열리지 않게.
+/// Mac 잠금 파일은 설치 폴더에 쓸 수 없으면 못 잡는다: 그때만 잠금 없이(None) 열고 창이 문제를 알린다.
+pub fn window_lock(paths: &Paths) -> Result<Option<AppLock>, String> {
     match AppLock::try_acquire(paths, LockName::Window) {
-        Ok(Some(held)) => Ok(held),
+        Ok(Some(held)) => Ok(Some(held)),
         Ok(None) => Err("garmin-box 설정 창이 이미 열려 있습니다.".into()),
+        Err(_) if preflight(paths).is_some() => Ok(None),
         Err(error) => Err(error.to_string()),
     }
 }
 
-/// 설정 창을 열고 닫힐 때까지 돈다. 설치 폴더에 쓸 수 없으면(preflight) 잠금 없이 열어 창에서 알린다.
+/// 설정 창을 열고 닫힐 때까지 돈다. 설치 폴더에 쓸 수 없으면 창이 알린다.
 pub fn run_app(paths: Paths) -> Result<(), String> {
-    let _window_lock = match preflight(&paths) {
-        None => Some(window_lock(&paths)?),
-        Some(_) => None,
-    };
+    let _window_lock = window_lock(&paths)?;
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
