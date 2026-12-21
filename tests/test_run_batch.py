@@ -411,7 +411,8 @@ class SchemaTests(unittest.TestCase):
         for error, kind in ((psycopg.OperationalError("failed to resolve host 'x'"), "network"),
                             (psycopg.errors.ConnectionTimeout("connection timeout expired"), "network"),
                             (psycopg.OperationalError(refused), "supabase"), (psycopg.errors.QueryCanceled("statement timeout"), "supabase")):
-            with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp}), redirect_stdout(io.StringIO()), \
+            # Windows: 실패 경로의 traceback 순환 참조로 main()의 로그 파일이 GC 전까지 열려 있어 정리 오류를 무시한다
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp}), redirect_stdout(io.StringIO()), \
                     mock.patch.object(run_batch, "read_env_file", return_value=values), mock.patch.object(run_batch, "require_config_complete"), \
                     mock.patch.object(run_batch, "garmin_login") as login, mock.patch("psycopg.connect", side_effect=error):
                 self.assertEqual(run_batch.main(["sync", "--no-prompt"]), run_batch.EXIT_FAIL)
