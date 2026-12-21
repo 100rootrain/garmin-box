@@ -90,7 +90,53 @@ pub fn copy_self(paths: &Paths) -> Result<(), String> {
 }
 
 pub fn deploy(paths: &Paths) -> Result<(), String> {
-    deploy_with(paths, payload())
+    deploy_with(paths, payload())?;
+    // 테스트가 실제 시작 메뉴에 바로가기를 만들지 않게 deploy_with 밖에 둔다
+    #[cfg(windows)]
+    create_shortcut(paths)?;
+    Ok(())
+}
+
+/// 시작 메뉴의 `garmin-box.lnk`: 상태 폴더의 실행 파일을 가리킨다(받은 파일을 지워도 다시 열 수 있다).
+#[cfg(windows)]
+fn create_shortcut(paths: &Paths) -> Result<(), String> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, IPersistFile,
+    };
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Programs, IShellLinkW, KF_FLAG_CREATE, SHGetKnownFolderPath, ShellLink,
+    };
+    use windows::core::{HSTRING, Interface};
+    let failed =
+        |error: windows::core::Error| format!("시작 메뉴 바로가기를 만들지 못했습니다: {error}");
+    unsafe {
+        // 화면 스레드는 이미 COM을 초기화했다. 어느 쪽이든 그대로 쓴다
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // 폴더가 없으면 만든다: 없을 때 빈 경로를 받으면 바로가기가 현재 폴더에 생긴다
+        let folder =
+            SHGetKnownFolderPath(&FOLDERID_Programs, KF_FLAG_CREATE, None).map_err(failed)?;
+        let programs = folder.to_string();
+        CoTaskMemFree(Some(folder.0 as *const _));
+        let programs = PathBuf::from(
+            programs.map_err(|error| format!("시작 메뉴 바로가기를 만들지 못했습니다: {error}"))?,
+        );
+        let link: IShellLinkW =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(failed)?;
+        link.SetPath(&HSTRING::from(paths.exe().as_os_str()))
+            .map_err(failed)?;
+        link.SetWorkingDirectory(&HSTRING::from(paths.state().as_os_str()))
+            .map_err(failed)?;
+        link.SetDescription(&HSTRING::from("garmin-box 설정"))
+            .map_err(failed)?;
+        let file: IPersistFile = link.cast().map_err(failed)?;
+        file.Save(
+            &HSTRING::from(programs.join("garmin-box.lnk").as_os_str()),
+            true,
+        )
+        .map_err(failed)?;
+    }
+    Ok(())
 }
 
 pub fn deploy_with(paths: &Paths, payload: Option<(&[u8], &str)>) -> Result<(), String> {

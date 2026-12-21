@@ -109,7 +109,10 @@ pub fn atomic_write(path: &Path, content: &str) -> io::Result<()> {
         file.sync_all()?;
         drop(file);
         if path.exists() {
-            fs::copy(path, &backup)?;
+            // 백업도 처음부터 제한된 파일로 만든다: 복사본은 Windows에서 부모 폴더의 넓은 권한을 물려받는다
+            let old = fs::read(path)?;
+            remove_file(&backup)?;
+            secret::create_private(&backup)?.write_all(&old)?;
         }
         fs::rename(&temp, path)
     })();

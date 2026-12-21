@@ -158,9 +158,17 @@ pub fn run_batch(
     tree::prepare(&mut command, lock);
     let mut child = command.spawn()?;
     let mut stdin = child.stdin.take().expect("stdin piped");
-    // 시작 신호 전에는 Python이 아무것도 하지 않는다 (Windows는 Job에 넣은 뒤에 보낸다)
-    if let Err(error) = tree::attach(&child).and_then(|()| stdin.write_all(b"START\n")) {
-        tree::kill(&mut child);
+    // 시작 신호 전에는 Python이 아무것도 하지 않는다. Windows는 Job에 넣은 뒤에 보내고, 넣지 못하면 끝낸다
+    let tree = match tree::attach(&child) {
+        Ok(tree) => tree,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
+    if let Err(error) = stdin.write_all(b"START\n") {
+        tree.kill(&mut child);
         let _ = child.wait();
         return Err(error);
     }
@@ -170,7 +178,7 @@ pub fn run_batch(
     let mut check = |child: &mut Child, stopped: &mut Option<bool>| {
         if stopped.is_none() && (cancel.load(Ordering::SeqCst) || Instant::now() >= deadline) {
             *stopped = Some(cancel.load(Ordering::SeqCst));
-            tree::kill(child);
+            tree.kill(child);
         }
     };
     loop {
@@ -194,7 +202,7 @@ pub fn run_batch(
     drop(stdin);
     let status = child.wait()?;
     if let Some(cancelled) = stopped {
-        tree::wait_empty(&mut child);
+        tree.wait_empty(&mut child);
         return Ok(RunResult {
             exit_code: -1,
             timed_out: !cancelled,
@@ -302,7 +310,7 @@ pub fn run_recorded(
     }
 }
 
-/// 프로세스 묶음 관리. Mac은 새 프로세스 그룹과 killpg, Windows는 Job(Windows 작업에서 추가).
+/// 프로세스 묶음 관리. Mac은 새 프로세스 그룹과 killpg, Windows는 Job.
 #[cfg(unix)]
 mod tree {
     use std::io;
@@ -326,23 +334,108 @@ mod tree {
         }
     }
 
-    pub fn attach(_child: &Child) -> io::Result<()> {
-        Ok(())
+    /// 자식이 이끄는 프로세스 그룹
+    pub struct Tree;
+
+    pub fn attach(_child: &Child) -> io::Result<Tree> {
+        Ok(Tree)
     }
 
-    pub fn kill(child: &mut Child) {
-        // 이미 끝난 그룹이면 ESRCH, macOS는 EPERM도 낸다: 어느 쪽이든 할 일이 없다
-        unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
-    }
+    impl Tree {
+        pub fn kill(&self, child: &mut Child) {
+            // 이미 끝난 그룹이면 ESRCH, macOS는 EPERM도 낸다: 어느 쪽이든 할 일이 없다
+            unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
+        }
 
-    /// 그룹에 남은 프로세스(stdout을 닫은 손자)가 없어질 때까지 최대 10초 기다린다.
-    pub fn wait_empty(child: &mut Child) {
-        let group = child.id() as i32;
-        for _ in 0..100 {
-            if unsafe { libc::killpg(group, 0) } != 0 {
-                return;
+        /// 그룹에 남은 프로세스(stdout을 닫은 손자)가 없어질 때까지 최대 10초 기다린다.
+        pub fn wait_empty(&self, child: &mut Child) {
+            let group = child.id() as i32;
+            for _ in 0..100 {
+                if unsafe { libc::killpg(group, 0) } != 0 {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+#[cfg(windows)]
+mod tree {
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command};
+
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    };
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    use crate::app_lock::InheritedLock;
+
+    pub fn prepare(command: &mut Command, _lock: InheritedLock) {
+        // 창 없는 앱(설정 창·예약 실행)이 콘솔 프로그램을 띄우면 검은 창이 뜬다
+        command.creation_flags(CREATE_NO_WINDOW.0);
+    }
+
+    /// KILL_ON_JOB_CLOSE Job. 핸들은 상속하지 않고 breakaway도 허용하지 않아 자식·손자가 모두 같은 Job에 속한다.
+    /// 앱이 강제 종료돼 핸들이 닫히면 OS가 남은 프로세스를 모두 끝낸다.
+    pub struct Tree(HANDLE);
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    pub fn attach(child: &Child) -> io::Result<Tree> {
+        let tree = Tree(unsafe { CreateJobObjectW(None, None) }?);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        unsafe {
+            SetInformationJobObject(
+                tree.0,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of_val(&limits) as u32,
+            )?;
+            AssignProcessToJobObject(tree.0, HANDLE(child.as_raw_handle()))?;
+        }
+        Ok(tree)
+    }
+
+    impl Tree {
+        pub fn kill(&self, _child: &mut Child) {
+            unsafe {
+                let _ = TerminateJobObject(self.0, 1);
+            }
+        }
+
+        /// Job에 남은 프로세스가 없어질 때까지 최대 10초 기다린다.
+        pub fn wait_empty(&self, _child: &mut Child) {
+            for _ in 0..100 {
+                let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+                let read = unsafe {
+                    QueryInformationJobObject(
+                        Some(self.0),
+                        JobObjectBasicAccountingInformation,
+                        (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                        size_of_val(&accounting) as u32,
+                        None,
+                    )
+                };
+                if read.is_err() || accounting.ActiveProcesses == 0 {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
         }
     }
 }

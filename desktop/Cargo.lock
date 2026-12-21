@@ -2038,11 +2038,13 @@ dependencies = [
  "flate2",
  "gpui-kit",
  "libc",
+ "roxmltree 0.20.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tar",
  "tempfile",
+ "windows 0.62.2",
 ]
 
 [[package]]

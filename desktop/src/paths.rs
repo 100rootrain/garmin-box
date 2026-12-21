@@ -113,6 +113,13 @@ impl Paths {
 /// 정보 입력 전에 통과해야 한다. 문제가 없으면 None.
 pub fn preflight(paths: &Paths) -> Option<String> {
     let state = paths.state();
+    // Windows Python 번들은 비 ASCII 경로의 CA 파일을 libcurl이 읽지 못한다(C# 실행 검증 기록). 우회하지 않고 멈춘다
+    if cfg!(windows) && !state.to_string_lossy().is_ascii() {
+        return Some(format!(
+            "현재 Python 번들은 한글 등 비 ASCII 설치 경로에서 인증서를 읽지 못합니다. 이 PC에서는 설정을 진행할 수 없습니다.\n경로: {}",
+            state.display()
+        ));
+    }
     let probe = state.join(".write-check");
     let written = std::fs::create_dir_all(&state)
         .and_then(|()| std::fs::write(&probe, ""))
@@ -166,6 +173,19 @@ mod tests {
                 "python/lib/python3.13/site-packages/garmindb/GarminConnectConfig.json.example"
             ));
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn non_ascii_install_path_stops_before_anything() {
+        let root = tempfile::tempdir().unwrap();
+        let korean = root.path().join("홍길동");
+        let problem = preflight(&Paths::under(root.path(), &korean.join("garmin-box"))).unwrap();
+        assert!(problem.starts_with(
+            "현재 Python 번들은 한글 등 비 ASCII 설치 경로에서 인증서를 읽지 못합니다. 이 PC에서는 설정을 진행할 수 없습니다."
+        ));
+        assert!(problem.contains(&korean.join("garmin-box").display().to_string()));
+        assert!(!korean.exists(), "파일 배치 전에 멈춘다");
     }
 
     #[test]

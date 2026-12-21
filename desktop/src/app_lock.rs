@@ -13,9 +13,23 @@ pub enum LockName {
 pub struct AppLock {
     #[cfg(unix)]
     file: std::fs::File,
+    #[cfg(windows)]
+    mutex: windows::Win32::Foundation::HANDLE,
+    #[cfg(windows)]
+    name: String,
+    #[cfg(windows)]
+    abandoned: bool,
+}
+
+// Win32 뮤텍스는 소유 스레드가 다시 기다리면 재진입으로 성공한다. 화면 스레드의 두 번째 작업을 막으려고
+// 이 스레드가 잡은 이름을 따로 기억한다. 다른 스레드·프로세스는 뮤텍스가 막는다 (AppLock.cs와 같다).
+#[cfg(windows)]
+thread_local! {
+    static MINE: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
 }
 
 /// 자식 프로세스에 물려줄 잠금. Mac에서는 fd: 앱이 강제 종료돼도 자식이 끝날 때까지 잠금이 남는다.
+/// Windows는 물려주지 않는다: 앱이 죽으면 Job(KILL_ON_JOB_CLOSE)이 자식을 모두 끝낸다.
 #[derive(Clone, Copy, Debug)]
 pub struct InheritedLock {
     #[cfg(unix)]
@@ -44,23 +58,85 @@ impl AppLock {
         }
     }
 
+    /// 이미 잡혀 있으면 `Ok(None)`. 이 스레드가 이미 잡았어도 `Ok(None)`. 잡은 스레드에서 놓아야 한다.
+    #[cfg(windows)]
+    pub fn try_acquire(_paths: &Paths, name: LockName) -> io::Result<Option<AppLock>> {
+        AppLock::acquire_named(match name {
+            LockName::Work => r"Local\garmin-box",
+            LockName::Window => r"Local\garmin-box-window",
+        })
+    }
+
+    #[cfg(windows)]
+    fn acquire_named(name: &str) -> io::Result<Option<AppLock>> {
+        use windows::Win32::Foundation::{
+            CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        };
+        use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        if MINE.with_borrow(|mine| mine.contains(name)) {
+            return Ok(None);
+        }
+        let mutex = unsafe { CreateMutexW(None, false, &windows::core::HSTRING::from(name)) }?;
+        let abandoned = match unsafe { WaitForSingleObject(mutex, 0) } {
+            WAIT_OBJECT_0 => false,
+            // 소유권은 얻었다. 이전 실행이 성공했다는 뜻은 아니며, 모든 작업이 설정 완료 표식·런타임 표식을 매번 다시 확인한다
+            WAIT_ABANDONED => true,
+            other => {
+                let error = (other != WAIT_TIMEOUT).then(io::Error::last_os_error);
+                unsafe {
+                    let _ = CloseHandle(mutex);
+                }
+                return error.map_or(Ok(None), Err);
+            }
+        };
+        MINE.with_borrow_mut(|mine| mine.insert(name.to_string()));
+        Ok(Some(AppLock {
+            mutex,
+            name: name.to_string(),
+            abandoned,
+        }))
+    }
+
     /// 이전 실행이 잠금을 잡은 채 비정상 종료됐는지. flock은 OS가 풀어 주므로 Mac에서는 늘 false다.
     pub fn was_abandoned(&self) -> bool {
+        #[cfg(windows)]
+        return self.abandoned;
+        #[cfg(unix)]
         false
     }
 
     pub fn inheritable(&self) -> InheritedLock {
-        use std::os::fd::AsRawFd;
-        InheritedLock {
-            fd: self.file.as_raw_fd(),
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            InheritedLock {
+                fd: self.file.as_raw_fd(),
+            }
         }
+        #[cfg(windows)]
+        InheritedLock {}
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AppLock {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::ReleaseMutex;
+        unsafe {
+            let _ = ReleaseMutex(self.mutex);
+            let _ = CloseHandle(self.mutex);
+        }
+        MINE.with_borrow_mut(|mine| mine.remove(&self.name));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     use std::io::{BufRead, BufReader, Write};
+    #[cfg(target_os = "macos")]
     use std::process::Stdio;
 
     fn paths(root: &tempfile::TempDir) -> Paths {
@@ -135,6 +211,63 @@ mod tests {
             AppLock::try_acquire(&paths, LockName::Work)
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    /// 실행 중인 garmin-box와 겹치지 않게 테스트마다 다른 이름을 쓴다
+    #[cfg(windows)]
+    fn test_name() -> String {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        format!(
+            r"Local\garmin-box-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        )
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn second_holder_is_refused() {
+        let name = test_name();
+        let first = AppLock::acquire_named(&name).unwrap();
+        let other = name.clone();
+        let second = std::thread::spawn(move || AppLock::acquire_named(&other).unwrap().is_some())
+            .join()
+            .unwrap();
+        assert!(first.is_some());
+        assert!(!second);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_thread_cannot_acquire_twice_until_released() {
+        let name = test_name();
+        let first = AppLock::acquire_named(&name).unwrap();
+        assert!(first.is_some());
+        // 뮤텍스만으로는 같은 스레드 재진입이 성공한다
+        assert!(AppLock::acquire_named(&name).unwrap().is_none());
+        drop(first);
+        assert!(AppLock::acquire_named(&name).unwrap().is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn abandoned_lock_is_owned_reported_and_released() {
+        let name = test_name();
+        let other = name.clone();
+        // 놓지 않고 스레드가 끝남 = 비정상 종료한 이전 실행
+        std::thread::spawn(move || std::mem::forget(AppLock::acquire_named(&other).unwrap()))
+            .join()
+            .unwrap();
+        let recovered = AppLock::acquire_named(&name).unwrap().unwrap();
+        assert!(recovered.was_abandoned());
+        drop(recovered);
+        assert!(
+            !AppLock::acquire_named(&name)
+                .unwrap()
+                .unwrap()
+                .was_abandoned()
         );
     }
 }

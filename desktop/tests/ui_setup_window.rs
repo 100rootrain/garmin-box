@@ -86,6 +86,24 @@ fn real_python() -> PathBuf {
     PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
 }
 
+/// python.exe는 옆의 DLL·Lib을 찾으므로 복사로는 돌지 않는다. venv 실행기와 바로 옆의 pyvenv.cfg로 진짜 Python을 가리킨다
+#[cfg(windows)]
+fn venv_python(target: &std::path::Path) {
+    static VENV: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let venv = VENV.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("garmin-box-ui-venv-{}", std::process::id()));
+        let status = std::process::Command::new(real_python())
+            .args(["-m", "venv", "--without-pip"])
+            .arg(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "venv를 만들지 못했다");
+        dir
+    });
+    fs::copy(venv.join("Scripts").join("python.exe"), target).unwrap();
+    fs::copy(venv.join("pyvenv.cfg"), target.with_file_name("pyvenv.cfg")).unwrap();
+}
+
 /// 상태 폴더에 가짜 런타임(실제 Python 링크 + 가짜 run_batch.py)을 둔 임시 프로필
 fn env_with(plan: Value, machine: FakeMachine) -> Env {
     let root = tempfile::tempdir().unwrap();
@@ -93,6 +111,8 @@ fn env_with(plan: Value, machine: FakeMachine) -> Env {
     fs::create_dir_all(paths.python().parent().unwrap()).unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(real_python(), paths.python()).unwrap();
+    #[cfg(windows)]
+    venv_python(&paths.python());
     let app = paths.run_batch().parent().unwrap().to_path_buf();
     fs::create_dir_all(&app).unwrap();
     fs::copy(

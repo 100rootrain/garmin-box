@@ -42,10 +42,15 @@ pub fn sync_command(paths: &Paths, scheduled: bool) -> i32 {
     )
 }
 
-/// 수동 실행의 결과 안내. Mac은 터미널에 출력한다.
+/// 수동 실행의 결과 안내. Mac은 터미널에 출력하고, Windows는 창 없이 실행되므로 메시지 창을 띄운다.
 #[cfg(not(windows))]
 fn show(message: &str) {
     println!("{message}");
+}
+
+#[cfg(windows)]
+fn show(message: &str) {
+    crate::message_box(message, false);
 }
 
 /// 예약 실행(Mac)은 setup_mac.scheduled 순서를 따른다: 그날 실행했으면 건너뛰고, 네트워크를 기다린 뒤 잠금 안에서

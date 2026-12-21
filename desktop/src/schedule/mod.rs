@@ -1,4 +1,4 @@
-//! 매일 자동 실행 등록. Windows는 작업 스케줄러(Windows 작업에서 추가), Mac은 LaunchAgent.
+//! 매일 자동 실행 등록. Windows는 작업 스케줄러, Mac은 LaunchAgent.
 use chrono::{NaiveDateTime, NaiveTime};
 
 use crate::paths::Paths;
@@ -7,6 +7,11 @@ use crate::paths::Paths;
 pub mod mac;
 #[cfg(target_os = "macos")]
 use mac as os;
+// XML 규칙은 Mac에서도 테스트한다. 등록은 Windows에서만 쓴다
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod windows;
+#[cfg(windows)]
+use self::windows as os;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScheduleOutcome {

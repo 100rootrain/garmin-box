@@ -11,3 +11,19 @@ pub mod ui;
 
 #[cfg(test)]
 pub(crate) mod test_support;
+
+/// Windows 메시지 창. 창 없이 실행된 동기화·실행 전 확인 실패·창 중복을 알린다.
+#[cfg(windows)]
+pub fn message_box(text: &str, error: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::HSTRING;
+    let style = if error { MB_OK | MB_ICONERROR } else { MB_OK };
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(text),
+            &HSTRING::from("garmin-box"),
+            style,
+        );
+    }
+}
