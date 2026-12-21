@@ -10,6 +10,24 @@ pub enum LockName {
     Window,
 }
 
+/// Windows 뮤텍스 이름. 실제 상태 폴더는 이전 C# 앱과 같은 이름이라 업그레이드 중에도 서로 막는다.
+/// 다른 상태 폴더(테스트의 임시 폴더)는 폴더마다 따로 잡혀, 동시에 도는 테스트끼리나 실행 중인 앱과 겹치지 않는다.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn mutex_name(paths: &Paths, name: LockName) -> String {
+    use sha2::Digest;
+    let base = match name {
+        LockName::Work => r"Local\garmin-box",
+        LockName::Window => r"Local\garmin-box-window",
+    };
+    match Paths::from_env() {
+        Ok(real) if real.state() == paths.state() => base.to_string(),
+        _ => {
+            let digest = sha2::Sha256::digest(paths.state().to_string_lossy().as_bytes());
+            format!("{base}-{:x}", digest)
+        }
+    }
+}
+
 pub struct AppLock {
     #[cfg(unix)]
     file: std::fs::File,
@@ -60,11 +78,8 @@ impl AppLock {
 
     /// 이미 잡혀 있으면 `Ok(None)`. 이 스레드가 이미 잡았어도 `Ok(None)`. 잡은 스레드에서 놓아야 한다.
     #[cfg(windows)]
-    pub fn try_acquire(_paths: &Paths, name: LockName) -> io::Result<Option<AppLock>> {
-        AppLock::acquire_named(match name {
-            LockName::Work => r"Local\garmin-box",
-            LockName::Window => r"Local\garmin-box-window",
-        })
+    pub fn try_acquire(paths: &Paths, name: LockName) -> io::Result<Option<AppLock>> {
+        AppLock::acquire_named(&mutex_name(paths, name))
     }
 
     #[cfg(windows)]
@@ -212,6 +227,22 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn real_state_keeps_legacy_mutex_names_and_other_folders_get_their_own() {
+        let real = Paths::from_env().unwrap();
+        assert_eq!(mutex_name(&real, LockName::Work), r"Local\garmin-box");
+        assert_eq!(
+            mutex_name(&real, LockName::Window),
+            r"Local\garmin-box-window"
+        );
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let work = mutex_name(&paths(&a), LockName::Work);
+        assert!(work.starts_with(r"Local\garmin-box-"), "{work}");
+        assert_eq!(work, mutex_name(&paths(&a), LockName::Work));
+        assert_ne!(work, mutex_name(&paths(&b), LockName::Work));
+        assert_ne!(work, mutex_name(&paths(&a), LockName::Window));
     }
 
     /// 실행 중인 garmin-box와 겹치지 않게 테스트마다 다른 이름을 쓴다
