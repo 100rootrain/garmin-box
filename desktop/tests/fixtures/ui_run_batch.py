@@ -49,7 +49,7 @@ elif behavior in ("mfa", "mfa-hang"):
     emit("mfa_required")
     if behavior == "mfa-hang":  # 인증 코드 창이 떠 있는 동안 끝나지 않는다(취소·창 닫기 테스트)
         time.sleep(60)
-    (HERE / "mfa.txt").write_text(sys.stdin.readline())
+    (HERE / "mfa.txt").write_text(sys.stdin.readline(), newline="")  # Windows가 \n을 \r\n으로 바꾸지 않게
     status(mode, "success", "동기화 완료", activities=3)
     emit("done", activities=3)
 elif behavior == "reauth":

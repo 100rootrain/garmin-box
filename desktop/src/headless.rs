@@ -325,6 +325,28 @@ mod tests {
         fs::write(path, status.to_string()).unwrap();
     }
 
+    /// Windows는 작업 스케줄러가 놓친 실행을 보충하므로 그날 실행 여부·네트워크를 보지 않고 바로 실행한다
+    #[cfg(windows)]
+    #[test]
+    fn windows_scheduled_run_starts_at_once_and_never_prompts() {
+        let _serial = crate::test_support::serial();
+        let p = profile(&minute_ago(), 3);
+        write_status(
+            &p.paths.status(),
+            json!({"finished_at": Local::now().to_rfc3339(), "result": "success"}),
+        );
+        let code = sync_with(
+            &p.paths,
+            &p.launch,
+            true,
+            &mut || panic!("Windows 예약은 네트워크를 기다리지 않는다"),
+            &mut |_| panic!("예약 실행은 알리지 않는다"),
+        );
+        assert_eq!(code, 3);
+        assert_eq!(ran(&p).unwrap(), "--await-start sync --no-prompt");
+    }
+
+    #[cfg(not(windows))]
     #[test]
     fn scheduled_run_waits_for_network_and_never_prompts() {
         let _serial = crate::test_support::serial();
@@ -342,6 +364,7 @@ mod tests {
         assert_eq!(ran(&p).unwrap(), "--await-start sync --no-prompt");
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn scheduled_run_does_nothing_when_already_ran() {
         let _serial = crate::test_support::serial();
@@ -361,6 +384,7 @@ mod tests {
         assert_eq!(ran(&p), None);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn manual_sync_during_network_wait_replaces_the_scheduled_run_unless_it_had_no_network() {
         let _serial = crate::test_support::serial();

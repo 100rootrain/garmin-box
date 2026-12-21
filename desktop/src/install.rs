@@ -157,7 +157,7 @@ mod tests {
     use super::*;
     use std::fs;
 
-    /// python/bin/python3.13(실행 권한), python/bin/python3 → python3.13 링크, app/run_batch.py
+    /// python/bin/python3.13(실행 권한), python/bin/python3 → python3.13 링크(unix만), app/run_batch.py
     fn archive() -> (Vec<u8>, String) {
         let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
@@ -172,13 +172,17 @@ mod tests {
         };
         add("python/bin/python3.13", 0o755, b"#!/bin/sh\n");
         add("app/run_batch.py", 0o644, b"print('new')\n");
-        let mut link = tar::Header::new_gnu();
-        link.set_entry_type(tar::EntryType::Symlink);
-        link.set_size(0);
-        link.set_mode(0o777);
-        builder
-            .append_link(&mut link, "python/bin/python3", "python3.13")
-            .unwrap();
+        // Windows 묶음에는 링크가 없고, Windows에서 링크를 만들려면 개발자 모드나 관리자 권한이 필요하다
+        #[cfg(unix)]
+        {
+            let mut link = tar::Header::new_gnu();
+            link.set_entry_type(tar::EntryType::Symlink);
+            link.set_size(0);
+            link.set_mode(0o777);
+            builder
+                .append_link(&mut link, "python/bin/python3", "python3.13")
+                .unwrap();
+        }
         let bytes = builder.into_inner().unwrap().finish().unwrap();
         let sha = sha256_hex(&bytes);
         (bytes, sha)
