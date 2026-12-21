@@ -115,6 +115,10 @@ fn unregister_with(paths: &Paths, launchctl: &dyn Fn(&[&str]) -> Output) -> Resu
 }
 
 pub fn is_registered(_paths: &Paths) -> bool {
+    loaded(&launchctl)
+}
+
+fn loaded(launchctl: &dyn Fn(&[&str]) -> Output) -> bool {
     launchctl(&["print", &format!("{}/{LABEL}", domain())])
         .status
         .success()
@@ -128,6 +132,7 @@ pub fn migrate_legacy(paths: &Paths) -> Result<(), String> {
 /// 예전 Python을 가리키는 LaunchAgent는 저장된 시각으로 다시 등록하고, 그 뒤에 예전 app/ 폴더와 ~/Applications 런처를
 /// 지운다. 등록돼 있지 않았으면 등록하지 않는다. 다시 등록한 뒤에는 plist가 새 실행 파일을 가리켜 다음 실행에서 건너뛴다.
 /// 등록에 실패하면 예전 plist를 되돌려 두어, 다음 로그인에는 예전 예약이 돌고 다음 실행에서 다시 등록한다.
+/// 예전 파일이 남아 있으면 전환이 끝나지 않은 것이다: 새 plist를 쓰고 bootstrap 전에 끝났을 수 있어 실제 등록을 확인한다.
 pub fn migrate_legacy_with(
     paths: &Paths,
     launchctl: &dyn Fn(&[&str]) -> Output,
@@ -136,8 +141,11 @@ pub fn migrate_legacy_with(
         "<string>{}</string>",
         escape(&paths.exe().to_string_lossy())
     );
+    let app = paths.state().join("app");
+    let launcher = paths.home().join("Applications/garmin-box.command");
+    let migrating = app.exists() || launcher.exists();
     if let Ok(old) = fs::read_to_string(agent(paths))
-        && !old.contains(&ours)
+        && (!old.contains(&ours) || (migrating && !loaded(launchctl)))
         && let Err(error) = register_with(
             paths,
             super::parse_time(&load_settings(paths).schedule_time),
@@ -148,11 +156,9 @@ pub fn migrate_legacy_with(
         return Err(error);
     }
     let failed = |error: io::Error| format!("예전 설치를 정리하지 못했습니다: {error}");
-    let app = paths.state().join("app");
     if app.exists() {
         fs::remove_dir_all(&app).map_err(failed)?;
     }
-    let launcher = paths.home().join("Applications/garmin-box.command");
     if launcher.exists() {
         fs::remove_file(&launcher).map_err(failed)?;
     }
@@ -371,6 +377,39 @@ mod tests {
         assert_eq!(plist["ProgramArguments"][0], paths.exe().to_str().unwrap());
         assert!(!paths.state().join("app").exists());
         assert!(!launcher.exists());
+    }
+
+    /// 새 plist를 쓰고 bootstrap 전에 끝났으면(강제 종료) 예전 파일이 남은 동안은 실제 등록 여부를 보고 다시 등록한다
+    #[test]
+    fn interrupted_migration_checks_launchd_while_legacy_files_remain() {
+        for (loaded, expected) in [
+            (false, vec!["print", "bootout", "bootstrap"]),
+            (true, vec!["print"]),
+        ] {
+            let (_root, paths) = profile();
+            let launcher = legacy(&paths, true);
+            fs::write(
+                agent(&paths),
+                agent_plist(&paths.exe(), NaiveTime::from_hms_opt(7, 30, 0).unwrap()),
+            )
+            .unwrap();
+            let calls = RefCell::new(Vec::new());
+            migrate_legacy_with(&paths, &|args| {
+                calls.borrow_mut().push(args[0].to_string());
+                output(
+                    if args[0] == "print" && !loaded {
+                        113
+                    } else {
+                        0
+                    },
+                    "",
+                )
+            })
+            .unwrap();
+            assert_eq!(*calls.borrow(), expected, "loaded={loaded}");
+            assert!(!paths.state().join("app").exists());
+            assert!(!launcher.exists());
+        }
     }
 
     #[test]
