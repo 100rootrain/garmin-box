@@ -35,6 +35,8 @@ try {
     if ($IsWindows) {
         cargo build --release --locked
         if ($LASTEXITCODE) { throw 'release build failed' }
+        # 정적 CRT(desktop/.cargo/config.toml) 확인: RUSTFLAGS가 덮으면 재배포 패키지가 없는 PC에서 뜨지 않는다
+        if (Select-String -Path (Join-Path $desktop 'target/release/GarminBox.exe') -Pattern 'VCRUNTIME140' -SimpleMatch -Encoding ascii -Quiet) { throw 'GarminBox.exe depends on VCRUNTIME140.dll' }
         Copy-Item (Join-Path $desktop 'target/release/GarminBox.exe') $publish
         Get-FileHash (Join-Path $publish 'GarminBox.exe') -Algorithm SHA256
     } else {
