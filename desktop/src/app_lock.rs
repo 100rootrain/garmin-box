@@ -19,7 +19,6 @@ pub struct AppLock {
 #[derive(Clone, Copy, Debug)]
 pub struct InheritedLock {
     #[cfg(unix)]
-    #[expect(dead_code, reason = "runner.rs가 자식에게 물려줄 때 읽는다")]
     pub(crate) fd: std::os::fd::RawFd,
 }
 

@@ -3,6 +3,7 @@ pub mod app_lock;
 pub mod config_files;
 pub mod install;
 pub mod paths;
+pub mod runner;
 pub mod secret;
 
 #[cfg(test)]
