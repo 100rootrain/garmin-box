@@ -805,6 +805,9 @@ impl SetupWindow {
         if skipped && let Some(verified) = &self.verified {
             found["garmin"] = verified.garmin.clone(); // 건너뛴 로그인은 앞서 통과한 결과(이름·DB 위치)를 쓴다
         }
+        if found["garmin"]["ok"] != true {
+            self.discard_check(true); // 실패한 로그인과 확인용 토큰은 버리고, 아래에서 채울 이번 결과는 남긴다
+        }
         let mut lines = Vec::new();
         for (key, label) in [
             ("garmin", "Garmin"),
@@ -855,8 +858,6 @@ impl SetupWindow {
                 password,
                 garmin: found["garmin"].clone(),
             });
-        } else {
-            self.discard_check(true);
         }
         if all_ok {
             self.check = Some(found);

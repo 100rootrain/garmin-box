@@ -37,13 +37,15 @@ if mode == "check":
     if behavior == "slow":
         time.sleep(1)
     skip = "--skip-garmin" in sys.argv
-    if not skip:
+    garmin_fails = behavior == "garmin-fails"
+    if not skip and not garmin_fails:
         (HOME / ".GarminDb").mkdir(parents=True, exist_ok=True)
         (HOME / ".GarminDb" / "garmin_tokens.check.json").write_text("{}")
     github = ({"ok": False, "message": "토큰 오류"} if behavior == "github-fails" else
               {"ok": True, "login": "me", "public": True, "files": ["other.json"], "gist_id": "abcdef1",
                "url": "https://gist.github.com/me/abcdef1"})
-    garmin = {"ok": True} if skip else {"ok": True, "name": "Me", "db_path": str(HOME / "HealthData/DBs/garmin_activities.db")}
+    garmin = ({"ok": True} if skip else {"ok": False, "message": "로그인 실패"} if garmin_fails else
+              {"ok": True, "name": "Me", "db_path": str(HOME / "HealthData/DBs/garmin_activities.db")})
     emit("check_result", garmin=garmin, postgres={"ok": True}, github=github)
 elif behavior in ("mfa", "mfa-hang"):
     emit("mfa_required")

@@ -335,6 +335,25 @@ fn check_shows_each_service_and_enables_setup(cx: &mut TestAppContext) {
     assert!(!enabled(cx, handle, "setup"));
 }
 
+/// Garmin 로그인이 실패해도 서비스별 결과를 남긴다: 어느 항목을 고칠지 보여야 한다
+#[gpui_kit::test]
+fn garmin_failure_keeps_each_service_result(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let env = env(json!({"check": "garmin-fails"}));
+    let handle = open(cx, &env);
+    check_ok(cx, handle);
+    assert_eq!(
+        label(cx, handle, "check-result"),
+        "✗ Garmin: 로그인 실패\n✓ Supabase: 연결됨\n✓ GitHub: 연결됨"
+    );
+    assert_eq!(
+        label(cx, handle, "status"),
+        "실패한 항목의 입력을 고친 뒤 다시 연결 확인을 누르세요."
+    );
+    assert!(!enabled(cx, handle, "setup"));
+    assert!(!env.paths.check_token().exists());
+}
+
 #[gpui_kit::test]
 fn new_email_without_password_is_refused(cx: &mut TestAppContext) {
     let _serial = serial();
