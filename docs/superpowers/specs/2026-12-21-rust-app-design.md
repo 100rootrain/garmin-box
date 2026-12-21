@@ -193,6 +193,19 @@ Windows 기존 사용자는 4번에 해당하는 일이 없습니다. 파일 이
 - **Mac 보안 검사:** ad-hoc 서명한 앱이 직접 푼 Python 런타임으로 `psycopg`, `garmindb`, `certifi`를 쓸 때 Gatekeeper가 막지 않는지 확인합니다. launchd가 복사본 실행 파일을 실행할 때도 마찬가지입니다.
 - **잠금 호환:** Rust `File::try_lock`이 Mac에서 `flock`을 써서 Python `fcntl.flock`과 서로를 막는지 확인합니다. 막지 못하면 `libc::flock`을 직접 씁니다.
 
+**확인 결과 (2026-12-21, Apple Silicon, macOS 27.3)**
+
+- **잠금 호환: 통과.** Rust `File::try_lock`과 Python `fcntl.flock`이 양쪽 방향으로 서로를 막습니다(`app_lock.rs` 테스트).
+  - Mac에서 다른 스레드가 자식 프로세스를 띄우는 순간에는 자식이 잠금 파일을 잠시 물려받습니다. 그래서 방금 푼 잠금이 바로 다시 잡히지 않을 수 있습니다.
+  - 테스트는 차례로 돌려서 피합니다. 실제 앱에서는 창 잠금이 자식에게 잠시 넘어갈 수 있지만, 창 잠금은 창이 열려 있는 동안 계속 잡혀 있으므로 영향이 없습니다.
+- **ad-hoc 서명한 앱이 푼 Python: 통과 (격리 표시 없이 실행).** 포장한 `garmin-box.app`의 실행 파일로 임시 홈에 묶음을 풀었습니다.
+  - `import ssl, certifi, psycopg, garmindb`가 성공했습니다.
+  - 풀린 파일에는 격리 표시(`com.apple.quarantine`)가 없었습니다.
+- **launchd가 복사본 실행: 통과.** 상태 폴더에 복사한 `GarminBox`를 임시 LaunchAgent로 실행했고 종료 코드는 0이었습니다.
+  - 복사본은 번들 밖이라 `codesign -v`가 "invalid Info.plist"를 보고합니다.
+  - 격리 표시가 없는 파일은 실행할 때 이 검사를 하지 않아 문제가 되지 않습니다.
+- **브라우저로 받은 dmg를 Finder에서 처음 열기: 사용자 확인 대기.** 격리 표시를 붙인 `~/Downloads/garmin-box-확인용_0.2.0_aarch64.dmg`를 만들어 두었습니다.
+
 ## 빌더에게 맡기는 것
 
 - 모듈 나누기: 기능별로 나눕니다(설치, 설정 파일, 실행, 잠금, 예약, 화면). 작은 앱이라 크레이트는 하나입니다.
