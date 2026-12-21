@@ -40,8 +40,9 @@ pub fn save_settings(paths: &Paths, settings: &Settings) -> io::Result<()> {
     atomic_write(&paths.settings(), &serde_json::to_string_pretty(settings)?)
 }
 
-/// KEY=VALUE, 첫 '='만 구분자. run_batch.py와 같은 규칙.
+/// KEY=VALUE, 첫 '='만 구분자. run_batch.py와 같은 규칙. 맨 앞 BOM은 Python(utf-8-sig)·이전 C#처럼 뗀다.
 pub fn parse_env(text: &str) -> BTreeMap<String, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     text.split('\n')
         .map(str::trim)
         .filter(|line| !line.starts_with('#'))
@@ -329,6 +330,17 @@ mod tests {
         assert_eq!(
             parse_env("# 주석\n=x\nA=1\r\n"),
             BTreeMap::from([("A".to_string(), "1".to_string())])
+        );
+    }
+
+    #[test]
+    fn env_drops_leading_bom_like_python_and_csharp() {
+        assert_eq!(
+            parse_env("\u{feff}SUPA_DSN=x\nA=1\n"),
+            BTreeMap::from([
+                ("A".to_string(), "1".to_string()),
+                ("SUPA_DSN".to_string(), "x".to_string())
+            ])
         );
     }
 
