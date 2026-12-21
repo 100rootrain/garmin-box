@@ -35,6 +35,9 @@ elif behavior == "chatty":
     while True:
         print("still working", flush=True)
         time.sleep(0.01)
+elif behavior == "close-stdout":
+    os.close(1)
+    time.sleep(15)
 elif behavior == "exit-without-status":
     sys.exit(2)
 elif behavior == "reauth":

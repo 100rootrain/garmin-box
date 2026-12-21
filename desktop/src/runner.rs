@@ -200,7 +200,14 @@ pub fn run_batch(
         check(&mut child, &mut stopped); // 출력이 계속 와도 기한을 확인한다
     }
     drop(stdin);
-    let status = child.wait()?;
+    // 출력만 먼저 닫고 계속 도는 경우에도 기한·취소를 확인한다
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        check(&mut child, &mut stopped);
+        std::thread::sleep(Duration::from_millis(100));
+    };
     if let Some(cancelled) = stopped {
         tree.wait_empty(&mut child);
         return Ok(RunResult {
@@ -760,6 +767,24 @@ mod tests {
             result.unwrap_err(),
             "제한 시간 안에 끝나지 않아 중단했습니다."
         );
+    }
+
+    /// 출력을 먼저 닫고 계속 도는 경우에도 기한·취소를 확인한다: 잠금을 잡은 채 끝없이 기다리지 않게
+    #[test]
+    fn timeout_applies_after_child_closes_stdout() {
+        let _serial = crate::test_support::serial();
+        let f = fixture();
+        let started = Instant::now();
+        let options = RunOptions {
+            timeout: Duration::from_secs(1),
+            ..options(Mode::Sync, "close-stdout")
+        };
+        let (result, _) = run(&f, &options, None, &AtomicBool::new(false));
+        assert_eq!(
+            result.unwrap_err(),
+            "제한 시간 안에 끝나지 않아 중단했습니다."
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
