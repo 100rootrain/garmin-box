@@ -27,5 +27,15 @@ class BeginnerGuideTests(unittest.TestCase):
         self.assertNotIn("Start-Transcript", ps1)          # 정제 전 출력을 파일에 남기지 않는다
         self.assertNotIn("garmin_tokens.json", ps1)        # 토큰 삭제 재시도는 EXE 경로에서 제거
 
+    def test_mac_guide_and_launcher_match_the_installer(self):
+        for name in ("README.md", "README.en.md"):
+            readme = (ROOT / name).read_text(encoding="utf-8")
+            mac = readme.split("## Mac", 1)[1]
+            for text in ("setup_mac.sh", "~/Applications/garmin-box.command", "~/Library/Application Support/garmin-box"):
+                self.assertIn(text, mac, name)
+        launcher = (ROOT / "run_garmin_batch.sh").read_text(encoding="utf-8")
+        self.assertIn('app/setup_mac.py" --sync', launcher)
+        self.assertNotIn("garmin_tokens.json", launcher)   # 토큰 삭제 재시도는 하지 않는다
+
     def test_english_readme_accepts_uri_dsn(self):
         self.assertNotIn("not a URL", (ROOT / "README.en.md").read_text(encoding="utf-8"))

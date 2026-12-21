@@ -4,7 +4,8 @@
 
 Stores Garmin Connect activities in Supabase and shows yearly and all-time
 statistics in a GitHub profile gist. On Windows, a single `GarminBox.exe`
-handles installation, connection checks, the first sync, and the daily task.
+handles installation, connection checks, the first sync, and the daily task. On a
+Mac, a terminal script does the same ([Mac](#mac)).
 
 > **Note:** Garmin blocks logins from cloud/data-center IP addresses (such as OCI)
 > with HTTP 429. Download Garmin data only from a PC on a normal home or office
@@ -12,16 +13,23 @@ handles installation, connection checks, the first sync, and the daily task.
 
 ## Requirements
 
-- A Windows 10/11 64-bit PC with internet access. Python and Git are not needed.
+- A Windows 10/11 64-bit PC or a Mac with macOS 11 or later, and internet access.
+  Python and Git are not needed.
 - Your Garmin Connect email and password. If two-step verification is on, you
-  enter the code inside the program during the connection check.
-- A Supabase database connection string. Both a URI (`postgresql://...`) and
-  key=value conninfo (`host=... password=...`) work.
+  enter the code during the connection check.
+- A Supabase database connection string. In Supabase's **Connect** dialog, choose
+  **Session pooler** (port 5432). Direct connection is IPv6-only and may not be
+  reachable from your network. Both a URI (`postgresql://...`) and
+  key=value conninfo (`host=... password=...`) work. In a URI, write `@`, `/`,
+  and `%` in the password as `%40`, `%2F`, and `%25`; in conninfo, leave them as
+  they are.
   [Find your connection string](https://supabase.com/docs/guides/database/connecting-to-postgres)
 - A GitHub token with only the gist scope
   ([create](https://github.com/settings/tokens/new?scopes=gist&description=garmin-box))
   and the gist that shows the statistics ([new gist](https://gist.github.com/)),
   entered as a URL or ID.
+
+Sections 1-3 are for Windows. For a Mac, see [Mac](#mac).
 
 ## 1. Install
 
@@ -79,6 +87,57 @@ Open `garmin-box` from the Start menu.
 - Activities deleted on Garmin can remain in the Supabase and gist statistics;
   the sync result shows a warning when that happens.
 
+## Mac
+
+### Install
+
+Run this in Terminal:
+
+    curl -fsSL https://github.com/100rootrain/garmin-box/archive/refs/heads/master.tar.gz | tar xz
+    ./garmin-box-master/setup_mac.sh
+
+1. It installs its Python runtime into
+   `~/Library/Application Support/garmin-box`. No administrator rights are
+   needed, and you can delete the downloaded `garmin-box-master` folder
+   afterwards.
+2. Enter the Garmin email and password, Supabase connection string, GitHub
+   token, gist URL or ID, and the daily run time. The password, connection
+   string, and token are not shown while you type.
+3. It checks the connections and asks again if one fails. This step does not
+   save settings or change tables or the gist.
+4. Choose the gist file and confirm. It saves the settings, runs the first sync,
+   and registers the daily run.
+
+Passwords and tokens are stored as plain text in
+`~/.GarminDb/GarminConnectConfig.json` and `~/.garmin-box.env`. Only your own
+account can read them; the files are not encrypted.
+
+### Daily automatic run
+
+- It runs at the time you entered, only while you are logged in.
+- If the Mac was asleep, it runs after waking. If it was off, it runs once after
+  your next login. Power settings are not changed.
+- macOS may notify you that a background item was added. Turning it off in
+  **System Settings → General → Login Items** stops the daily run.
+
+### Reopening
+
+Double-click `~/Applications/garmin-box.command` in Finder. It shows the latest
+result and a menu:
+
+- **1) 지금 동기화**: sync now
+- **2) 설정 변경·재인증**: change settings or sign in again. Leaving the password,
+  connection string, or token empty keeps the saved value. If the latest result
+  says `재인증 필요` (re-authentication needed), leave the password empty and
+  enter the code if asked.
+- **3) 자동 실행 등록·시각 변경**: register the daily run or change its time
+- **4) 자동 실행 해제**: stop the daily run
+
+To update, run the install commands again; settings are kept. To uninstall,
+choose **4)**, then delete `~/Library/Application Support/garmin-box` and
+`~/Applications/garmin-box.command`. To remove the saved password and tokens as
+well, delete `~/.GarminDb` and `~/.garmin-box.env`.
+
 ## Advanced
 
 ### Manual run
@@ -88,6 +147,8 @@ Open `garmin-box` from the Start menu.
 show a notice.
 
     powershell -ExecutionPolicy Bypass -File .\run_garmin_batch.ps1
+
+On a Mac, `./run_garmin_batch.sh` syncs with the installed program.
 
 ### Disabling an old manual task
 
@@ -100,7 +161,7 @@ automatically.
 ### Linux / OCI
 
 Do not download Garmin data on cloud servers such as OCI; cloud IPs may receive
-HTTP 429. Download on a Windows PC, then copy `garmin_activities.db` to
+HTTP 429. Download on a Windows PC or Mac, then copy `garmin_activities.db` to
 `$HOME/HealthData/DBs/garmin_activities.db` on the server. For another location,
 add `GARMIN_SQLITE=/path/to/garmin_activities.db` to `$HOME/.garmin-box.env`
 on the server. Set `SUPA_DSN`, `GITHUB_TOKEN`, and `GIST_ID` in the same file.
@@ -123,6 +184,12 @@ the .NET 10 SDK.
     & $PY -I -X utf8 -m unittest discover -s tests -t . -v
     dotnet test GarminBox.slnx
     powershell -ExecutionPolicy Bypass -File build\release.ps1
+
+On a Mac, run the Python tests like this. The C# tests run only on Windows.
+
+    python3.13 -m venv .venv
+    .venv/bin/pip install --no-deps -r build/windows-requirements.lock
+    .venv/bin/python -m unittest discover -s tests -t . -v
 
 To preview the statistics only, run `.venv/bin/python update_gist.py --dry-run`.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""garmin-box 수집 진입점. Windows에서는 GarminBox.exe가 `-I -X utf8 --await-start`로 실행한다.
+"""garmin-box 수집 진입점. Windows에서는 GarminBox.exe가 `-I -X utf8 --await-start`로, Mac에서는 setup_mac.py가 실행한다.
 
 모드: check(연결 확인) / setup(테이블 생성 + 최초 전체 수집) / sync(매일 수집).
 stdout은 한 줄 JSON 이벤트, 종료 코드는 EXIT_*. 파일 로그는 비밀값을 지운 뒤에만 쓴다.
@@ -11,6 +11,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import traceback
@@ -18,6 +19,7 @@ import urllib.request
 from contextlib import closing, suppress
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 EXIT_OK, EXIT_FAIL, EXIT_NOT_STARTED, EXIT_REAUTH = 0, 1, 3, 4
 HERE = Path(__file__).resolve().parent
@@ -28,6 +30,13 @@ CHECK_TOKEN = GARMINDB_DIR / "garmin_tokens.check.json"  # 연결 확인용. 운
 ENV_FILE = Path.home() / ".garmin-box.env"
 ENV_KEYS = ("SUPA_DSN", "GITHUB_TOKEN", "GIST_ID", "GIST_FILENAME")
 REAUTH_MESSAGE = "Garmin 재인증이 필요합니다. garmin-box를 열어 비밀번호 칸을 비운 채 연결 확인을 누르세요."
+
+
+def state_directory():
+    """설정 완료 표시·상태·로그 폴더. Windows는 EXE의 Paths.InstallDir과 같은 위치다."""
+    local = os.environ.get("LOCALAPPDATA")
+    return (Path(local) if local else Path.home() / "Library" / "Application Support") / "garmin-box"
+
 
 REDACT = lambda text: text  # main()에서 실제 비밀값으로 바꾼다
 WARNINGS = []
@@ -65,7 +74,7 @@ def read_env_file(path):
 
 
 _SECRET_PATTERNS = (
-    (re.compile(r"(postgres(?:ql)?://[^:/@\s]+:)[^@\s]+@"), r"\1***@"),
+    (re.compile(r"(postgres(?:ql)?://[^:/@\s]+:)\S+@"), r"\1***@"),
     (re.compile(r"(?i)\b(password|passwd|access_token|refresh_token|token|ticket|code)=('[^']*'|[^\s&\"']+)"), r"\1=***"),
     (re.compile(r"(?i)\b(bearer)\s+\S+"), r"\1 ***"),
 )
@@ -84,8 +93,16 @@ def make_redactor(secrets):
     return redact
 
 
+def uri_password(dsn):
+    """postgresql:// 주소에 사용자가 적은 비밀번호(쿼리 매개변수를 뺀 마지막 '@' 앞). libpq는 첫 '@'나 '/'에서 끊어 읽는다."""
+    match = re.match(r"postgres(?:ql)?://[^:/@]*:(.*?)@(?:[^/?@]*(?:/[^?@]*)?\?[a-z_]+=.*|[^@]*)$", dsn)
+    return match.group(1) if match else ""
+
+
 def secrets_of(values):
     found = [values.get("SUPA_DSN"), values.get("GITHUB_TOKEN"), os.environ.get("GARMIN_PASSWORD")]
+    password = uri_password(values.get("SUPA_DSN") or "")
+    found += [password, *re.split("[@/]", password)]  # 끊긴 조각이 호스트·포트로 오류에 나온다
     with suppress(Exception):
         found.append(json.loads(GARMIN_CONFIG.read_text(encoding="utf-8"))["credentials"]["password"])
     with suppress(Exception):
@@ -415,7 +432,13 @@ def sync(mode, values, prompt_allowed, log, factory=None):
         need(values, key, label)
     # setup이 거부한 테이블을 지금 동기화·예약 실행이 반올림해 올리지 않게 모든 업로드 경로에서 검사한다
     emit("progress", stage="schema", message="Supabase 테이블 확인")
-    check_schema(values["SUPA_DSN"], create=mode == "setup")
+    import psycopg
+    try:
+        check_schema(values["SUPA_DSN"], create=mode == "setup")
+    except psycopg.OperationalError as error:
+        # 예약 실행은 network만 다시 시도한다. 로그인 거절은 접속 실패와 예외 타입이 같고 sqlstate도 없어, 서버가 보낸 FATAL로 구분한다
+        answered = error.sqlstate or "FATAL:" in str(error)
+        raise Failure("supabase" if answered else "network", f"Supabase에 연결하지 못했습니다: {error}") from error
     config = saved_garmin_config()
     emit("progress", stage="login", message="Garmin 로그인")
     adapter = garmin_login(config, prompt_allowed, factory)
@@ -424,7 +447,7 @@ def sync(mode, values, prompt_allowed, log, factory=None):
     emit("progress", stage="list", message=f"Garmin 활동 {total}건 확인")
     # Windows 전체 동기화의 DB 경로는 Garmin 설정에서 계산한 값이 우선한다 (.env에 중복 저장하지 않는다)
     env = child_env(values, GARMIN_SQLITE=str(db_path))
-    cli = Path(sys.executable).parent / "Scripts" / "garmindb_cli.py"
+    cli = Path(sysconfig.get_path("scripts")) / "garmindb_cli.py"  # Windows는 Scripts, Mac은 bin
     activities_dir = Path(config.get_activities_dir())
 
     def run_cli(latest):
@@ -482,10 +505,28 @@ def check_github(token, gist_ref):
             "files": sorted(gist["files"]), "url": gist["html_url"]}
 
 
+def cut_by_password(dsn):
+    """비밀번호에 그대로 적은 특수문자 때문에 libpq가 주소를 잘못 끊었는지. 그러면 실제 서버 주소가 호스트나 DB 이름으로 밀려난다."""
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict
+    try:
+        parsed = conninfo_to_dict(dsn)
+    except psycopg.ProgrammingError:
+        return True
+    return "@" in parsed.get("host", "") or bool(re.search(r"@[^@/]*:\d+(/|$)", parsed.get("dbname", "")))
+
+
 def check_postgres(dsn):
     import psycopg
-    with psycopg.connect(dsn, connect_timeout=15) as pg:
-        pg.execute("select 1")
+    try:
+        with psycopg.connect(dsn, connect_timeout=15) as pg:
+            pg.execute("select 1")
+    except psycopg.Error:
+        unescaped = dict.fromkeys(re.findall(r"[@/ ]|%(?![0-9A-Fa-f]{2})", uri_password(dsn)))
+        if not unescaped or not cut_by_password(dsn):
+            raise
+        fixes = ", ".join(f"{'공백' if c == ' ' else c} → {quote(c, safe='')}" for c in unescaped)
+        raise Failure("input", f"연결 문자열의 비밀번호에 있는 특수문자를 바꿔 입력하세요: {fixes} (서버 주소 앞의 @는 그대로 둡니다)") from None
     return {}
 
 
@@ -537,10 +578,13 @@ def configured_db_path():
     return Path.home() / "HealthData" / "DBs" / "garmin_activities.db"
 
 
-def check(values, factory=None):
-    """연결 확인: 테이블·gist를 만들거나 고치지 않는다 (Garmin 확인용 토큰만 저장)."""
+def check(values, factory=None, skip_garmin=False):
+    """연결 확인: 테이블·gist를 만들거나 고치지 않는다 (Garmin 확인용 토큰만 저장).
+
+    skip_garmin: 호출자가 같은 입력으로 방금 통과한 로그인을 반복하지 않는다(요청 제한). 확인용 토큰은 그대로 둔다.
+    """
     result = {
-        "garmin": check_item(lambda: check_garmin(factory)),
+        "garmin": {"ok": True} if skip_garmin else check_item(lambda: check_garmin(factory)),
         "postgres": check_item(lambda: check_postgres(need(values, "SUPA_DSN", "Supabase 연결 문자열"))),
         "github": check_item(lambda: check_github(need(values, "GITHUB_TOKEN", "GitHub 토큰"),
                                                   need(values, "GIST_ID", "Gist URL 또는 ID"))),
@@ -558,10 +602,11 @@ def main(argv=None):
     parser.add_argument("mode", choices=("check", "setup", "sync"))
     parser.add_argument("--await-start", action="store_true")
     parser.add_argument("--no-prompt", action="store_true")
+    parser.add_argument("--skip-garmin", action="store_true")
     args = parser.parse_args(argv)
 
     global REDACT
-    state_dir = Path(os.environ["LOCALAPPDATA"]) / "garmin-box"
+    state_dir = state_directory()
     log = lambda line: None  # .env 읽기·로그 폴더 준비가 실패해도 아래에서 failed 이벤트와 상태를 남긴다
     try:
         values = {**read_env_file(ENV_FILE), **{k: os.environ[k] for k in ENV_KEYS if os.environ.get(k)}}
@@ -569,7 +614,7 @@ def main(argv=None):
         log = Log(state_dir / "logs", REDACT)
         log(f"start {args.mode}")
         if args.mode == "check":
-            return check(values)
+            return check(values, skip_garmin=args.skip_garmin)
         require_config_complete(state_dir)
         summary = sync(args.mode, values, not args.no_prompt, log)
         write_status(state_dir, args.mode, "success", "동기화 완료", **summary)
@@ -584,7 +629,7 @@ def main(argv=None):
     emit("failed", kind=failure.kind, message=str(failure))
     log(f"failed {failure.kind}: {failure}")
     if args.mode != "check":
-        write_status(state_dir, args.mode, "reauth" if failure.kind == "reauth" else "failed", REDACT(str(failure)))
+        write_status(state_dir, args.mode, "reauth" if failure.kind == "reauth" else "failed", REDACT(str(failure)), kind=failure.kind)
     return EXIT_REAUTH if failure.kind == "reauth" else EXIT_FAIL
 
 

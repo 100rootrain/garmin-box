@@ -61,6 +61,14 @@ class StartupFailureTests(unittest.TestCase):
         self.assertIn('"failed"', out.getvalue())
 
 
+class StateDirectoryTests(unittest.TestCase):
+    def test_local_app_data_wins_and_mac_uses_application_support(self):
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": "base"}):
+            self.assertEqual(run_batch.state_directory(), Path("base") / "garmin-box")
+            del os.environ["LOCALAPPDATA"]
+            self.assertEqual(run_batch.state_directory(), Path.home() / "Library" / "Application Support" / "garmin-box")
+
+
 class EnvAndRedactionTests(unittest.TestCase):
     def test_env_file_keeps_equals_unicode_and_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -75,6 +83,16 @@ class EnvAndRedactionTests(unittest.TestCase):
                       "?ticket=ST-123&x=1 Authorization: Bearer abc.def pa=ss")
         for leaked in ("pw0rd", "ghp_secretvalue", "'a b'", "ST-123", "abc.def", "pa=ss"):
             self.assertNotIn(leaked, text)
+
+    def test_redacts_password_pieces_split_by_unescaped_characters(self):
+        """비밀번호에 @나 /가 그대로 있으면 libpq가 거기서 끊어, 남은 조각이 호스트·포트로 오류에 나온다."""
+        dsn = "postgresql://postgres.ref:front@tail@pooler.example.com:5432/postgres"
+        redact = run_batch.make_redactor(run_batch.secrets_of({"SUPA_DSN": dsn}))
+        text = redact(f"failed to resolve host 'tail@pooler.example.com' / {dsn}")
+        for leaked in ("front", "tail"):
+            self.assertNotIn(leaked, text)
+        shaped = run_batch.make_redactor([])(f"dsn {dsn}")   # 값을 몰라도 형식만으로 지운다
+        self.assertNotIn("tail", shaped)
 
     def test_log_file_gets_only_redacted_text(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -385,6 +403,23 @@ class SchemaTests(unittest.TestCase):
             self.assertEqual(caught.exception.kind, "schema", mode)
             self.assertEqual(pg.execute.call_count, statements, mode)
 
+    def test_only_unreachable_supabase_is_recorded_as_network(self):
+        """예약 실행은 network만 다시 시도한다. 서버가 거절한 로그인을 같은 값으로 반복하지 않는다."""
+        import psycopg
+        values = {"SUPA_DSN": "host=x", "GITHUB_TOKEN": "t", "GIST_ID": "g"}
+        refused = 'connection failed: connection to server at "x", port 5432 failed: FATAL:  password authentication failed for user "u"'
+        for error, kind in ((psycopg.OperationalError("failed to resolve host 'x'"), "network"),
+                            (psycopg.errors.ConnectionTimeout("connection timeout expired"), "network"),
+                            (psycopg.OperationalError(refused), "supabase"), (psycopg.errors.QueryCanceled("statement timeout"), "supabase")):
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp}), redirect_stdout(io.StringIO()), \
+                    mock.patch.object(run_batch, "read_env_file", return_value=values), mock.patch.object(run_batch, "require_config_complete"), \
+                    mock.patch.object(run_batch, "garmin_login") as login, mock.patch("psycopg.connect", side_effect=error):
+                self.assertEqual(run_batch.main(["sync", "--no-prompt"]), run_batch.EXIT_FAIL)
+                status = json.loads((run_batch.state_directory() / "status.json").read_text(encoding="utf-8"))
+            login.assert_not_called()
+            self.assertEqual((status["result"], status["kind"]), ("failed", kind), error)
+            self.assertIn(str(error), status["message"])
+
 
 class LocalIdsTests(unittest.TestCase):
     """요약 JSON 조건은 원격 ID의 수집 완료 판정에만 쓰고, 여분·건수는 sync_supa가 올리는 SQLite 전체 행으로 센다."""
@@ -457,6 +492,7 @@ class SyncSupaTests(unittest.TestCase):
                 os.environ["GARMIN_BOX_ALLOW_EMPTY"] = "1"
                 sync_supa.main()
                 cursor.executemany.assert_not_called()
+                self.assertIsNone(connect.call_args.kwargs["prepare_threshold"])   # Transaction pooler에서도 업로드된다
 
 
 class TokenWritingGarmin(FakeGarmin):
@@ -497,6 +533,49 @@ class GarminCheckTokenTests(unittest.TestCase):
         self.assertEqual(result["db_path"], str(self.db))   # 저장 시점 재확인용
         self.assertEqual(self.token.read_text(encoding="utf-8"), "A")
         self.assertEqual(self.check_token.read_text(encoding="utf-8"), "checked")
+
+
+class PostgresCheckTests(unittest.TestCase):
+    def failure(self, dsn, error="failed to resolve host 'tail@pooler.example.com'"):
+        import psycopg
+        with mock.patch("psycopg.connect", side_effect=psycopg.OperationalError(error)):
+            return run_batch.check_item(lambda: run_batch.check_postgres(dsn))
+
+    def test_unescaped_password_characters_are_explained_without_leaking(self):
+        for password, fix in (("front@tail", "@ → %40"), ("front/tail", "/ → %2F"), ("front%zztail", "% → %25"), ("front tail", "공백 → %20"),
+                              ("front@x/tail", "@ → %40, / → %2F"), ("front/x?tail", "/ → %2F")):
+            result = self.failure(f"postgresql://postgres.ref:{password}@pooler.example.com:5432/postgres")
+            self.assertEqual((result["ok"], result["kind"]), (False, "input"))
+            self.assertIn(fix, result["message"])
+            for leaked in ("front", "tail"):
+                self.assertNotIn(leaked, result["message"])
+
+    def test_password_ends_at_the_last_at_sign_before_query_parameters(self):
+        for rest, password in (("pw@host:5432/db?application_name=a@b", "pw"), ("pw@host?application_name=a@b/c", "pw"),
+                               ("a@b/c@host:5432/db?application_name=a@b", "a@b/c"), ("p?w@x@host/db", "p?w@x"), ("a@b?c@host/db", "a@b?c")):
+            self.assertEqual(run_batch.uri_password(f"postgresql://postgres.ref:{rest}"), password, rest)
+
+    def test_other_failures_keep_the_original_reason(self):
+        for dsn in ("postgresql://postgres:front%40tail@pooler.example.com:5432/postgres", "host=pooler.example.com password=front@tail",
+                    "postgresql://postgres:front@pooler.example.com:5432/postgres?application_name=garmin@mac",
+                    "postgresql://postgres:front@pooler.example.com:5432/postgres?%61pplication_name=garmin@mac",
+                    "postgresql://postgres:front@pooler.example.com:5432/db@unit",
+                    "postgresql://postgres:front@pooler.example.com:5432/db@unit:archive", "postgresql://pooler.example.com:5432/postgres?user=me@mac"):
+            result = self.failure(dsn, "connection refused")
+            self.assertEqual((result["kind"], "connection refused" in result["message"]), ("unexpected", True), dsn)
+
+    def test_skipping_garmin_neither_logs_in_nor_drops_the_checked_token(self):
+        """이미 통과한 Garmin 로그인을 다시 하지 않는다(요청 제한 429)."""
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as out, \
+                mock.patch.object(run_batch, "CHECK_TOKEN", Path(tmp) / "check.json"), mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp}), \
+                mock.patch.object(run_batch, "check_garmin") as garmin, mock.patch.object(run_batch, "check_postgres", return_value={}), \
+                mock.patch.object(run_batch, "check_github", return_value={}), \
+                mock.patch.object(run_batch, "read_env_file", return_value={"SUPA_DSN": "d", "GITHUB_TOKEN": "t", "GIST_ID": "g"}):
+            run_batch.CHECK_TOKEN.write_text("checked")
+            self.assertEqual(run_batch.main(["check", "--skip-garmin"]), run_batch.EXIT_OK)
+            garmin.assert_not_called()
+            self.assertTrue(run_batch.CHECK_TOKEN.exists())
+            self.assertTrue(json.loads(out.getvalue().splitlines()[-1])["garmin"]["ok"])
 
 
 class GithubCheckTests(unittest.TestCase):
