@@ -13,20 +13,23 @@ use crate::paths::Paths;
 use crate::runner::{Launch, Mode, RunOptions, run_recorded};
 use crate::schedule::parse_time;
 
-/// 로그아웃 등으로 launchd가 끝내라고 하면(SIGTERM·SIGHUP) 하위 프로세스 묶음을 정리하고 실패를 기록한다
+/// 로그아웃 등으로 launchd가 끝내라고 하거나(SIGTERM·SIGHUP) 터미널에서 Ctrl+C(SIGINT)를 누르면
+/// 하위 프로세스 묶음을 정리하고 실패를 기록한다. Python은 다른 프로세스 그룹이라 SIGINT를 직접 받지 않는다.
 static STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+fn stop_on_signals() {
+    extern "C" fn stop(_: libc::c_int) {
+        STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        unsafe { libc::signal(signal, stop as *const () as libc::sighandler_t) };
+    }
+}
 
 pub fn sync_command(paths: &Paths, scheduled: bool) -> i32 {
     #[cfg(unix)]
-    {
-        extern "C" fn stop(_: libc::c_int) {
-            STOP.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        unsafe {
-            libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
-            libc::signal(libc::SIGHUP, stop as *const () as libc::sighandler_t);
-        }
-    }
+    stop_on_signals();
     sync_with(
         paths,
         &Launch::installed(paths),
@@ -449,6 +452,22 @@ mod tests {
             ["다른 작업(동기화 또는 설정)이 진행 중입니다. 끝난 뒤 다시 실행하세요."]
         );
         assert_eq!(ran(&p), None);
+    }
+
+    /// 터미널의 Ctrl+C도 로그아웃처럼 취소 경로로 보낸다: 앱만 죽으면 다른 프로세스 그룹의 Python이 잠금을 잡고 남는다
+    #[cfg(unix)]
+    #[test]
+    fn terminal_interrupt_cancels_like_logout() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _serial = crate::test_support::serial(); // STOP을 쓰는 sync_with 테스트와 겹치지 않게
+        stop_on_signals();
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            STOP.store(false, SeqCst);
+            unsafe { libc::raise(signal) };
+            assert!(STOP.load(SeqCst), "신호 {signal}");
+            unsafe { libc::signal(signal, libc::SIG_DFL) };
+        }
+        STOP.store(false, SeqCst);
     }
 
     #[test]
