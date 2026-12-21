@@ -1,7 +1,7 @@
 //! 인수가 없으면 설정 창, `--sync [--scheduled]`이면 창 없이 동기화한다.
 use std::process::ExitCode;
 
-use garmin_box::{headless, paths};
+use garmin_box::{headless, paths, ui};
 
 fn main() -> ExitCode {
     // GarminDB가 새로 쓰는 토큰·기록·로그도 본인만 읽는다
@@ -15,14 +15,17 @@ fn main() -> ExitCode {
         Ok(paths) => paths,
         Err(problem) => return fail(scheduled, &problem),
     };
-    if let Some(problem) = paths::preflight(&paths) {
-        return fail(scheduled, &problem);
-    }
     if args.iter().any(|arg| arg == "--sync") {
+        if let Some(problem) = paths::preflight(&paths) {
+            return fail(scheduled, &problem);
+        }
         return ExitCode::from(headless::sync_command(&paths, scheduled).clamp(0, 255) as u8);
     }
-    // 설정 창은 화면 작업에서 붙인다
-    ExitCode::SUCCESS
+    // 설치 폴더 문제(preflight)는 창이 상태 줄로 알린다
+    match ui::run_app(paths) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(problem) => fail(false, &problem),
+    }
 }
 
 /// 예약 실행은 알릴 곳이 없다: 실패 코드만 남긴다

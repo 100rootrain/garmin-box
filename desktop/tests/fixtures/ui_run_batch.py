@@ -45,6 +45,13 @@ if mode == "check":
                "url": "https://gist.github.com/me/abcdef1"})
     garmin = {"ok": True} if skip else {"ok": True, "name": "Me", "db_path": str(HOME / "HealthData/DBs/garmin_activities.db")}
     emit("check_result", garmin=garmin, postgres={"ok": True}, github=github)
+elif behavior in ("mfa", "mfa-hang"):
+    emit("mfa_required")
+    if behavior == "mfa-hang":  # 인증 코드 창이 떠 있는 동안 끝나지 않는다(취소·창 닫기 테스트)
+        time.sleep(60)
+    (HERE / "mfa.txt").write_text(sys.stdin.readline())
+    status(mode, "success", "동기화 완료", activities=3)
+    emit("done", activities=3)
 elif behavior == "reauth":
     status(mode, "reauth", "재인증 필요", kind="reauth")
     emit("failed", kind="reauth", message="재인증 필요")

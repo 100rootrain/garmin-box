@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::Duration;
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, NaiveTime};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -19,19 +19,22 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Axis, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, TestSupportExt as _, Window, div, px,
+    AnyWindowHandle, App, AppContext as _, Axis, Context, Entity, Hsla, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
+    px,
 };
 use serde_json::Value;
 
 use super::buttons::{ButtonState, buttons};
 use super::machine::Machine;
+use super::mfa_dialog::MfaDialog;
 use crate::app_lock::{AppLock, LockName};
 use crate::config_files::{
-    SaveRequest, Settings, load_settings, parse_env, read_status, save_all, write_failure_status,
+    SaveRequest, Settings, load_settings, parse_env, read_status, save_all, save_settings,
+    write_failure_status,
 };
-use crate::paths::Paths;
+use crate::paths::{Paths, preflight};
 use crate::runner::{Event, Launch, Mode, RunOptions, RunResult, run_recorded};
 use crate::schedule::parse_time;
 use crate::secret;
@@ -76,7 +79,7 @@ enum Job {
 struct Running {
     _lock: AppLock,
     cancel: Arc<AtomicBool>,
-    _codes: mpsc::Sender<String>,
+    codes: mpsc::Sender<String>,
     job: Job,
     prepared: bool,
     check_event: Option<Value>,
@@ -116,6 +119,10 @@ pub struct SetupWindow {
     deploy_pending: bool,
     deploy_failed: bool,
     running: Option<Running>,
+    /// 떠 있는 인증 코드 창
+    mfa: Option<AnyWindowHandle>,
+    /// 작업 중에 창 닫기를 눌렀다: 작업이 끝나면 닫는다
+    closing: bool,
     status: Option<(Tone, String)>,
     settings: Settings,
     recent: Vec<String>,
@@ -196,6 +203,8 @@ impl SetupWindow {
             deploy_pending: false,
             deploy_failed: false,
             running: None,
+            mfa: None,
+            closing: false,
             status: None,
             settings: Settings::default(),
             recent: Vec::new(),
@@ -204,9 +213,22 @@ impl SetupWindow {
             progress_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         };
+        // 제목 표시줄의 닫기: 작업 중이면 취소하고 끝난 뒤 닫는다
+        let view = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            view.update(cx, |this, _| this.close_requested())
+                .unwrap_or(true)
+        });
         this.load_saved(window, cx);
         this.show_recent();
-        this.start_deploy(window, cx);
+        match preflight(&this.paths) {
+            // 설치 폴더에 쓸 수 없으면 어떤 작업도 못 한다: 알리고 버튼을 모두 끈다
+            Some(problem) => {
+                this.deploy_failed = true;
+                this.show(Tone::Failure, problem);
+            }
+            None => this.start_deploy(window, cx),
+        }
         this
     }
 
@@ -335,7 +357,7 @@ impl SetupWindow {
             let result = cx
                 .background_spawn(async move { machine.deploy(&paths) })
                 .await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 drop(held);
                 this.busy = false;
                 match result {
@@ -347,6 +369,9 @@ impl SetupWindow {
                             format!("프로그램 파일을 준비하지 못했습니다: {error}"),
                         );
                     }
+                }
+                if this.closing && this.close_requested() {
+                    return window.remove_window();
                 }
                 cx.notify();
             })
@@ -383,6 +408,7 @@ impl SetupWindow {
     }
 
     fn on_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.notify();
         let email = value(&self.email, cx).trim().to_string();
         let password = value(&self.password, cx);
         if email.is_empty() {
@@ -439,6 +465,7 @@ impl SetupWindow {
     }
 
     fn on_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.notify();
         let Some(found) = self.check.clone() else {
             return;
         };
@@ -471,6 +498,7 @@ impl SetupWindow {
     }
 
     fn on_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.notify();
         self.show(Tone::Info, "동기화하는 중입니다.");
         self.run(
             RunOptions::new(Mode::Sync),
@@ -549,7 +577,7 @@ impl SetupWindow {
         self.running = Some(Running {
             _lock: held,
             cancel,
-            _codes: codes,
+            codes,
             job,
             prepared: false,
             check_event: None,
@@ -605,8 +633,9 @@ impl SetupWindow {
                     running.prepared = true;
                 }
             }
-            Message::Event(event) => self.on_event(event),
+            Message::Event(event) => self.on_event(event, cx),
             Message::Finished(result) => {
+                self.close_mfa(cx);
                 // 잠금을 먼저 푼 뒤(Running을 버린다) 결과를 처리한다
                 if let Some(Running {
                     job,
@@ -629,19 +658,27 @@ impl SetupWindow {
                         cx,
                     );
                 }
+                if self.closing && self.close_requested() {
+                    return window.remove_window();
+                }
             }
         }
         cx.notify();
     }
 
-    fn on_event(&mut self, event: Event) {
+    fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
         let Some(running) = &mut self.running else {
             return;
         };
         match event {
             Event::Progress(message) | Event::Text(message) => self.append(message),
             Event::Warning(message) => self.append(format!("경고: {message}")),
-            Event::MfaRequired => self.append("Garmin 인증 코드를 입력하세요."),
+            Event::MfaRequired => {
+                let answer = running.codes.clone();
+                self.append("Garmin 인증 코드를 입력하세요.");
+                self.close_mfa(cx);
+                self.mfa = MfaDialog::open(answer, cx);
+            }
             Event::CheckResult(found) => running.check_event = Some(found),
             Event::Done(done) => running.done_event = Some(done),
             Event::Failed { kind, message } => {
@@ -834,28 +871,83 @@ impl SetupWindow {
         let synced = count.map_or("동기화 성공".to_string(), |n| {
             format!("첫 동기화 {n}건")
         });
-        match self.machine.register(&self.paths, at) {
-            Ok(outcome) if outcome.registered => {
-                let next = outcome
-                    .next_run
-                    .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
-                    .unwrap_or_default();
-                self.show(
-                    Tone::Success,
-                    format!("설정 완료 · {synced} · 다음 실행 {next} (로그인되어 있을 때만)"),
-                );
-            }
-            Ok(outcome) => self.show(
-                Tone::Failure,
-                format!("동기화 성공 / 자동 실행 설정 실패: {}", outcome.message),
+        match self.register(at) {
+            Ok(next) => self.show(
+                Tone::Success,
+                format!("설정 완료 · {synced} · 다음 실행 {next} (로그인되어 있을 때만)"),
             ),
-            Err(error) => self.show(
+            Err(why) => self.show(
                 Tone::Failure,
-                format!("동기화 성공 / 자동 실행 설정 실패: {error}"),
+                format!("동기화 성공 / 자동 실행 설정 실패: {why}"),
             ),
         }
+    }
+
+    /// 칸에 적힌 시각을 저장한 뒤 등록한다. 시각을 바꿀 때도 이것을 누른다.
+    fn on_register(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        let at = self.run_at.read(cx).time();
+        let settings = Settings {
+            schedule_time: at.format("%H:%M").to_string(),
+            ..load_settings(&self.paths)
+        };
+        if let Err(error) = save_settings(&self.paths, &settings) {
+            return self.show(
+                Tone::Failure,
+                format!("설정을 저장하지 못했습니다: {error}"),
+            );
+        }
+        match self.register(at) {
+            Ok(next) => self.show(
+                Tone::Success,
+                format!("매일 자동 실행을 등록했습니다. 다음 실행 {next} (로그인되어 있을 때만)"),
+            ),
+            Err(why) => self.show(Tone::Failure, why),
+        }
+    }
+
+    fn on_unregister(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        match self.machine.unregister(&self.paths) {
+            Ok(()) => self.show(Tone::Success, "자동 실행을 해제했습니다."),
+            Err(why) => self.show(Tone::Failure, why),
+        }
+        self.registered = self.machine.is_registered(&self.paths);
+    }
+
+    /// 등록하고 다음 실행 시각을 글로 돌려준다. 실패하면 까닭.
+    fn register(&mut self, at: NaiveTime) -> Result<String, String> {
+        let result = match self.machine.register(&self.paths, at) {
+            Ok(outcome) if outcome.registered => Ok(outcome
+                .next_run
+                .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_default()),
+            Ok(outcome) => Err(outcome.message),
+            Err(error) => Err(error),
+        };
         self.registered = self.machine.is_registered(&self.paths);
         self.show_recent();
+        result
+    }
+
+    /// 창을 닫아도 되면 true(저장하지 않은 확인용 토큰은 버린다). 작업 중이면 취소하고, 끝난 뒤 닫는다(C#과 같음).
+    pub fn close_requested(&mut self) -> bool {
+        if self.busy {
+            self.closing = true;
+            self.cancel();
+            return false;
+        }
+        let _ = fs::remove_file(self.paths.check_token());
+        true
+    }
+
+    fn close_mfa(&mut self, cx: &mut App) {
+        if let Some(dialog) = self.mfa.take() {
+            // 이미 닫힌 창이면 할 일이 없다
+            dialog
+                .update(cx, |_, window, _| window.remove_window())
+                .ok();
+        }
     }
 
     fn cancel(&mut self) {
@@ -997,7 +1089,17 @@ impl Render for SetupWindow {
             )
             .child(Field::new().label("Gist URL 또는 ID").child(Input::new(&self.gist).id("gist")))
             .child(Field::new().label("갱신할 gist 파일").child(gist_file))
-            .child(Field::new().label("매일 실행 시각").description(SCHEDULE_HELP).child(div().id("run-at").test_support().child(TimeField::new(&self.run_at))));
+            .child(
+                // 글의 최소 너비가 칸 너비를 밀어내지 않게(w_0 + min_w_full) 해서 칸 안에서 줄바꿈한다
+                Field::new().label("매일 실행 시각").child(
+                    v_flex()
+                        .w_0()
+                        .min_w_full()
+                        .gap_1()
+                        .child(h_flex().child(div().id("run-at").test_support().child(TimeField::new(&self.run_at))))
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(SCHEDULE_HELP)),
+                ),
+            );
 
         let check_text = self
             .check_lines
@@ -1014,15 +1116,16 @@ impl Render for SetupWindow {
                     .text_color(if *ok { theme.success } else { theme.danger })
                     .child(line.clone())
             }));
-        let target = self.gist_target(cx).unwrap_or_default();
-        let gist = h_flex()
-            .gap_2()
-            .child(line("gist-target", target, theme.foreground))
-            .children(
-                self.gist_url
-                    .clone()
-                    .map(|url| Link::new("gist-url").href(url.clone()).child(url)),
-            );
+        let gist = self.gist_target(cx).map(|target| {
+            h_flex()
+                .gap_2()
+                .child(line("gist-target", target, theme.foreground))
+                .children(
+                    self.gist_url
+                        .clone()
+                        .map(|url| Link::new("gist-url").href(url.clone()).child(url)),
+                )
+        });
         let status = self.status.clone().map(|(tone, message)| {
             let color = match tone {
                 Tone::Info => theme.foreground,
@@ -1031,7 +1134,6 @@ impl Render for SetupWindow {
             };
             (message, color)
         });
-        let (status_text, status_color) = status.unwrap_or_default();
         let schedule = if self.registered {
             format!("자동 실행: 매일 {}", self.settings.schedule_time)
         } else {
@@ -1046,12 +1148,12 @@ impl Render for SetupWindow {
                     .child(Button::new("check").label("연결 확인").disabled(!enabled.check).on_click(cx.listener(|this, _, window, cx| this.on_check(window, cx))))
                     .child(check_result),
             )
-            .child(gist)
+            .children(gist)
             .child(
                 h_flex()
                     .gap_3()
                     .child(Button::new("setup").primary().label("설정 시작").disabled(!enabled.setup).on_click(cx.listener(|this, _, window, cx| this.on_setup(window, cx))))
-                    .child(div().text_color(theme.muted_foreground).child("설정 파일 저장 → Supabase 테이블 생성 → 운동 기록 업로드 → 선택한 gist 파일 갱신 → 매일 자동 실행 등록")),
+                    .child(div().flex_1().min_w_0().text_sm().text_color(theme.muted_foreground).child("설정 파일 저장 → Supabase 테이블 생성 → 운동 기록 업로드 → 선택한 gist 파일 갱신 → 매일 자동 실행 등록")),
             )
             .child(
                 h_flex()
@@ -1059,21 +1161,21 @@ impl Render for SetupWindow {
                     .child(Button::new("sync").label("지금 동기화").disabled(!enabled.sync).on_click(cx.listener(|this, _, window, cx| this.on_sync(window, cx))))
                     .child(Button::new("cancel").label("취소").disabled(!enabled.cancel).on_click(cx.listener(|this, _, _, _| this.cancel()))),
             )
-            .child(line("status", status_text, status_color))
+            .children(status.map(|(text, color)| line("status", text, color)))
             .child(line("recent", self.recent.join("\n"), theme.foreground))
             .child(
                 h_flex()
                     .gap_2()
                     .child(line("schedule-line", schedule, theme.foreground))
-                    .child(Button::new("register").label("자동 실행 등록").disabled(!enabled.register))
-                    .child(Button::new("unregister").label("자동 실행 해제").disabled(!enabled.unregister)),
+                    .child(Button::new("register").label("자동 실행 등록").disabled(!enabled.register).on_click(cx.listener(|this, _, _, cx| this.on_register(cx))))
+                    .child(Button::new("unregister").label("자동 실행 해제").disabled(!enabled.unregister).on_click(cx.listener(|this, _, _, cx| this.on_unregister(cx)))),
             );
         let progress = div()
             .id("progress")
             .test_support()
             .aria_label(SharedString::from(self.progress.join("\n")))
             .flex_1()
-            .min_h(px(160.))
+            .min_h(px(120.))
             .mx_4()
             .mb_4()
             .p_2()

@@ -6,15 +6,15 @@ use std::time::{Duration, Instant};
 
 use chrono::{NaiveDateTime, NaiveTime};
 use garmin_box::app_lock::{AppLock, LockName};
-use garmin_box::config_files::{Settings, load_settings, parse_env, save_settings};
+use garmin_box::config_files::{Settings, load_settings, parse_env, read_status, save_settings};
 use garmin_box::paths::Paths;
 use garmin_box::schedule::ScheduleOutcome;
 use garmin_box::ui::machine::Machine;
 use garmin_box::ui::setup_window::SetupWindow;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, TestAppContext, Window, WindowBounds,
-    WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, TestAppContext, VisualTestContext, Window,
+    WindowBounds, WindowOptions, px, size,
 };
 use serde_json::{Value, json};
 
@@ -158,7 +158,10 @@ fn calls(env: &Env) -> Vec<Value> {
 }
 
 fn open(cx: &mut TestAppContext, env: &Env) -> AnyWindowHandle {
-    cx.update(gpui_kit::init);
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        garmin_box::ui::init(cx);
+    });
     let paths = env.paths.clone();
     let machine: Arc<dyn Machine> = env.machine.clone();
     let handle = cx.update(|cx| {
@@ -487,4 +490,220 @@ fn deploy_is_deferred_while_work_lock_is_held(cx: &mut TestAppContext) {
     click(cx, handle, "check");
     wait_idle(cx, handle);
     assert_eq!(env.machine.calls(), ["deploy"]); // 한 번만
+}
+
+fn registered_machine() -> FakeMachine {
+    FakeMachine {
+        registered: Mutex::new(true),
+        ..Default::default()
+    }
+}
+
+/// 본 창이 아닌 창(인증 코드 창)
+fn mfa_window(cx: &mut TestAppContext, main: AnyWindowHandle) -> Option<AnyWindowHandle> {
+    cx.update(|cx| cx.windows())
+        .into_iter()
+        .find(|window| *window != main)
+}
+
+/// 실제 하위 프로세스가 인증 코드를 요구해 창이 뜰 때까지 기다린다
+fn wait_mfa(cx: &mut TestAppContext, main: AnyWindowHandle) -> AnyWindowHandle {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        if let Some(dialog) = mfa_window(cx, main) {
+            return dialog;
+        }
+        assert!(Instant::now() < until, "인증 코드 창이 뜨지 않았다");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// 가짜 run_batch.py가 표준 입력으로 받은 인증 코드 줄
+fn mfa_answer(env: &Env) -> String {
+    fs::read_to_string(env.paths.run_batch().with_file_name("mfa.txt")).unwrap()
+}
+
+/// 제목 표시줄의 닫기. 창이 닫혀도 되면 true
+fn request_close(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+    let closed = VisualTestContext::from_window(handle, cx).simulate_close();
+    cx.run_until_parked();
+    closed
+}
+
+#[gpui_kit::test]
+fn mfa_dialog_sends_code(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let env = env(json!({"sync": "mfa"}));
+    saved(&env);
+    let handle = open(cx, &env);
+    click(cx, handle, "sync");
+    let dialog = wait_mfa(cx, handle);
+    assert!(label(cx, handle, "progress").contains("Garmin 인증 코드를 입력하세요."));
+    ui(cx, dialog, |window, cx| {
+        assert_eq!(window.find("mfa-code").focused(), Some(true));
+        window.input(" 123456 ", cx);
+        window.click("mfa-ok", cx);
+    });
+    wait_idle(cx, handle);
+    assert_eq!(mfa_answer(&env), "123456\n");
+    assert!(mfa_window(cx, handle).is_none());
+    assert_eq!(label(cx, handle, "status"), "동기화 완료 · 3건");
+}
+
+#[gpui_kit::test]
+fn mfa_dialog_cancel_and_escape_send_empty_line(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let env = env(json!({"sync": "mfa"}));
+    saved(&env);
+    let handle = open(cx, &env);
+    for how in ["mfa-cancel", "escape"] {
+        click(cx, handle, "sync");
+        let dialog = wait_mfa(cx, handle);
+        ui(cx, dialog, |window, cx| {
+            window.input("999", cx);
+            if how == "escape" {
+                window.press("escape", cx);
+            } else {
+                window.click(how, cx);
+            }
+        });
+        wait_idle(cx, handle);
+        assert_eq!(mfa_answer(&env), "\n", "{how}");
+        assert!(mfa_window(cx, handle).is_none(), "{how}");
+    }
+}
+
+#[gpui_kit::test]
+fn run_end_closes_open_mfa_dialog(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let env = env(json!({"sync": "mfa-hang"}));
+    saved(&env);
+    let handle = open(cx, &env);
+    click(cx, handle, "sync");
+    wait_mfa(cx, handle);
+    // 인증 코드 창이 떠 있어도 본 화면의 취소를 누를 수 있다
+    click(cx, handle, "cancel");
+    wait_idle(cx, handle);
+    assert!(mfa_window(cx, handle).is_none());
+    assert_eq!(label(cx, handle, "status"), "취소했습니다.");
+    assert_eq!(read_status(&env.paths).unwrap()["message"], "취소했습니다.");
+}
+
+#[gpui_kit::test]
+fn register_button_saves_time_then_registers(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let env = env(json!({}));
+    saved(&env);
+    let handle = open(cx, &env);
+    assert!(!enabled(cx, handle, "unregister"));
+    ui(cx, handle, |window, cx| {
+        window.click("run-at", cx);
+        window.press("left", cx);
+        window.input("0645", cx);
+    });
+    click(cx, handle, "register");
+    let settings = load_settings(&env.paths);
+    assert_eq!(settings.schedule_time, "06:45");
+    assert!(settings.config_complete);
+    assert_eq!(env.machine.calls(), ["deploy", "register 06:45"]);
+    assert_eq!(
+        label(cx, handle, "status"),
+        "매일 자동 실행을 등록했습니다. 다음 실행 2026-12-22 09:10 (로그인되어 있을 때만)"
+    );
+    assert_eq!(label(cx, handle, "schedule-line"), "자동 실행: 매일 06:45");
+    assert!(enabled(cx, handle, "unregister"));
+}
+
+#[gpui_kit::test]
+fn unregister_only_when_registered(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let env = env_with(json!({}), registered_machine());
+    saved(&env);
+    let handle = open(cx, &env);
+    assert!(enabled(cx, handle, "unregister"));
+    click(cx, handle, "unregister");
+    assert_eq!(label(cx, handle, "status"), "자동 실행을 해제했습니다.");
+    assert!(!enabled(cx, handle, "unregister"));
+    assert_eq!(env.machine.calls(), ["deploy", "unregister"]);
+}
+
+#[gpui_kit::test]
+fn schedule_line_shows_state(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let fresh = env(json!({}));
+    let handle = open(cx, &fresh);
+    assert_eq!(
+        label(cx, handle, "schedule-line"),
+        "자동 실행: 등록되어 있지 않음"
+    );
+    assert!(!enabled(cx, handle, "register"));
+    let done = env_with(json!({}), registered_machine());
+    saved(&done);
+    let handle = open(cx, &done);
+    assert_eq!(label(cx, handle, "schedule-line"), "자동 실행: 매일 07:30");
+}
+
+#[gpui_kit::test]
+fn closing_while_busy_cancels_then_closes(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let env = env(json!({"sync": "mfa-hang"}));
+    saved(&env);
+    let handle = open(cx, &env);
+    click(cx, handle, "sync");
+    wait_mfa(cx, handle);
+    assert!(!request_close(cx, handle), "작업 중에는 바로 닫지 않는다");
+    let until = Instant::now() + Duration::from_secs(20);
+    while !cx.update(|cx| cx.windows()).is_empty() {
+        assert!(Instant::now() < until, "작업을 끝내고 창을 닫지 않았다");
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(read_status(&env.paths).unwrap()["message"], "취소했습니다.");
+}
+
+#[gpui_kit::test]
+fn closing_drops_unsaved_check_token(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let env = env(json!({}));
+    let handle = open(cx, &env);
+    check_ok(cx, handle);
+    assert!(env.paths.check_token().exists());
+    assert!(request_close(cx, handle));
+    assert!(!env.paths.check_token().exists());
+}
+
+#[gpui_kit::test]
+fn preflight_failure_disables_everything(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    fs::write(&state, "").unwrap(); // 폴더 자리에 파일이 있어 쓸 수 없다
+    let env = Env {
+        paths: Paths::under(&root.path().join("home"), &state),
+        _root: root,
+        machine: Arc::new(FakeMachine::default()),
+    };
+    let handle = open(cx, &env);
+    assert!(label(cx, handle, "status").starts_with("설치 폴더에 쓸 수 없습니다."));
+    for id in ["check", "setup", "sync", "cancel", "register", "unregister"] {
+        assert!(!enabled(cx, handle, id), "{id}");
+    }
+    assert!(env.machine.calls().is_empty());
+}
+
+#[test]
+fn second_window_is_refused() {
+    let _serial = serial();
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::under(&root.path().join("home"), &root.path().join("state"));
+    let _open = AppLock::try_acquire(&paths, LockName::Window)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        garmin_box::ui::window_lock(&paths).err().as_deref(),
+        Some("garmin-box 설정 창이 이미 열려 있습니다.")
+    );
 }
