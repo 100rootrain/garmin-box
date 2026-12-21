@@ -79,6 +79,9 @@ pub(crate) fn sync_with(
             return 0;
         }
         wait_network();
+        if STOP.load(std::sync::atomic::Ordering::SeqCst) {
+            return 1; // 기다리는 동안 끝내라고 했다. 기록을 남기지 않아 다음 로그인 때 다시 보충한다
+        }
     }
     let held = match AppLock::try_acquire(paths, LockName::Work) {
         Ok(Some(held)) => held,
@@ -148,9 +151,10 @@ pub fn already_ran(at: NaiveTime, now: NaiveDateTime, status: Option<&Value>) ->
 }
 
 /// 잠자기에서 깨어나거나 로그인한 직후에는 Wi-Fi가 아직 없다. 최대 max 기다리고, 그래도 없으면 실행해 실패를 기록한다.
+/// 끝내라는 신호(STOP)를 받으면 바로 멈춘다.
 pub fn wait_for_network(mut reachable: impl FnMut() -> bool, max: Duration, pause: Duration) {
     let until = Instant::now() + max;
-    while Instant::now() < until {
+    while Instant::now() < until && !STOP.load(std::sync::atomic::Ordering::SeqCst) {
         if reachable() {
             return;
         }
@@ -410,6 +414,34 @@ mod tests {
             assert_eq!(code, 0);
             assert_eq!(ran(&p).is_some(), runs, "{status}");
         }
+    }
+
+    /// 로그인 직후 네트워크를 기다리다 로그아웃 신호를 받으면 더 기다리지 않고 Python도 시작하지 않는다
+    #[cfg(not(windows))]
+    #[test]
+    fn stop_signal_during_network_wait_ends_wait_and_skips_run() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _serial = crate::test_support::serial();
+        let p = profile(&minute_ago(), 0);
+        let started = Instant::now();
+        let code = sync_with(
+            &p.paths,
+            &p.launch,
+            true,
+            &mut || {
+                STOP.store(true, SeqCst);
+                wait_for_network(|| false, Duration::from_secs(5), Duration::from_millis(10));
+            },
+            &mut |_| panic!("예약 실행은 알리지 않는다"),
+        );
+        STOP.store(false, SeqCst);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(code, 1);
+        assert_eq!(ran(&p), None);
     }
 
     #[test]
