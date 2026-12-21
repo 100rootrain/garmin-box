@@ -788,14 +788,14 @@ fn unregister_only_when_registered(cx: &mut TestAppContext) {
     assert_eq!(env.machine.calls(), ["deploy", "unregister"]);
 }
 
-/// 작업 스케줄러에서 끄거나 매일이 아니게 바꾼 작업: 상태 줄은 꺼져 있다고 알리고, 해제 버튼으로 앱에서 지울 수 있다
+/// 작업 스케줄러에서 끄거나 매일이 아니게 바꾼 작업: 상태 줄은 매일 실행 예약이 없다고 알리고(주간이면 돌 수 있어 '꺼짐'이라 하지 않음), 해제 버튼으로 앱에서 지울 수 있다
 #[gpui_kit::test]
-fn disabled_task_shows_off_and_can_be_unregistered(cx: &mut TestAppContext) {
+fn not_daily_task_is_shown_and_can_be_unregistered(cx: &mut TestAppContext) {
     let _serial = serial();
     let env = env_with(
         json!({}),
         FakeMachine {
-            registered: Mutex::new(Registration::Off),
+            registered: Mutex::new(Registration::NotDaily),
             ..Default::default()
         },
     );
@@ -803,7 +803,7 @@ fn disabled_task_shows_off_and_can_be_unregistered(cx: &mut TestAppContext) {
     let handle = open(cx, &env);
     assert_eq!(
         label(cx, handle, "schedule-line"),
-        "자동 실행: 꺼져 있음 — 다시 켜려면 '자동 실행 등록'을 누르세요"
+        "자동 실행: 매일 실행 예약 없음 — 매일 실행하려면 '자동 실행 등록'을 누르세요"
     );
     assert!(enabled(cx, handle, "unregister"));
     click(cx, handle, "unregister");

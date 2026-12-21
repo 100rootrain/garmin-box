@@ -1165,8 +1165,10 @@ impl Render for SetupWindow {
         });
         let schedule = match self.registered {
             Registration::Daily(at) => format!("자동 실행: 매일 {}", at.format("%H:%M")),
-            Registration::Off => {
-                "자동 실행: 꺼져 있음 — 다시 켜려면 '자동 실행 등록'을 누르세요".to_string()
+            // 주간·격일로 바꾼 작업은 그 주기로 돌 수 있으므로 '꺼짐'이라 하지 않는다
+            Registration::NotDaily => {
+                "자동 실행: 매일 실행 예약 없음 — 매일 실행하려면 '자동 실행 등록'을 누르세요"
+                    .to_string()
             }
             Registration::Missing => "자동 실행: 등록되어 있지 않음".to_string(),
         };

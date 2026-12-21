@@ -1,6 +1,6 @@
 //! Windows 작업 스케줄러. 정의 XML과 다시 읽은 정의의 검사는 Scheduler.cs와 같다.
 //! XML 규칙은 어느 OS에서나 테스트하고, 등록(COM)은 Windows에서만 한다.
-use chrono::{NaiveDate, NaiveTime};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use roxmltree::{Document, Node};
 
 use super::Registration;
@@ -123,14 +123,14 @@ pub fn is_ours(xml: &str, exe: &str) -> bool {
         .any(|(command, _)| expand_env(command).to_lowercase() == exe.to_lowercase())
 }
 
-/// 다시 읽은 정의로 본 이 실행 파일 작업의 상태. 켜진 매일(DaysInterval 1) 트리거의 시:분이 실제 실행 시각이다:
-/// 등록이 거절돼도 작업은 이 시각에 돈다. 작업이나 트리거가 꺼졌거나 매일 트리거가 없으면 Off
-pub fn registration_of(xml: &str, exe: &str, enabled: bool) -> Registration {
+/// 다시 읽은 정의로 본 이 실행 파일 작업의 상태. 켜져 있고 종료 시각이 지나지 않은 매일(DaysInterval 1) 트리거의
+/// 시:분이 실제 실행 시각이다: 등록이 거절돼도 작업은 이 시각에 돈다. 그런 트리거가 없거나 작업이 꺼졌으면 NotDaily
+pub fn registration_of(xml: &str, exe: &str, enabled: bool, now: DateTime<Local>) -> Registration {
     if !is_ours(xml, exe) {
         return Registration::Missing;
     }
     let Ok(document) = Document::parse(xml) else {
-        return Registration::Off;
+        return Registration::NotDaily;
     };
     fn text<'a>(node: Option<Node<'a, '_>>) -> Option<&'a str> {
         node?.text().map(str::trim)
@@ -144,6 +144,7 @@ pub fn registration_of(xml: &str, exe: &str, enabled: bool) -> Registration {
                     child(Some(*trigger), "ScheduleByDay"),
                     "DaysInterval",
                 )) == Some("1")
+                && text(child(Some(*trigger), "EndBoundary")).is_none_or(|end| !ended(end, now))
         })
         .find_map(|trigger| {
             let (_, time) = text(child(Some(trigger), "StartBoundary"))?.split_once('T')?;
@@ -151,7 +152,16 @@ pub fn registration_of(xml: &str, exe: &str, enabled: bool) -> Registration {
         });
     match daily {
         Some(at) if enabled => Registration::Daily(at),
-        _ => Registration::Off,
+        _ => Registration::NotDaily,
+    }
+}
+
+/// 트리거 종료 시각(EndBoundary)이 지났는지. 오프셋이 없으면 이 PC의 현지 시각이다. 읽지 못하면 지나지 않은 것으로 본다
+fn ended(end: &str, now: DateTime<Local>) -> bool {
+    match DateTime::parse_from_rfc3339(end) {
+        Ok(end) => end <= now,
+        Err(_) => NaiveDateTime::parse_from_str(end, "%Y-%m-%dT%H:%M:%S%.f")
+            .is_ok_and(|end| end <= now.naive_local()),
     }
 }
 
@@ -361,7 +371,7 @@ mod registration {
         };
         let enabled = unsafe { task.Enabled() }.is_ok_and(|on| on.as_bool());
         xml(&task).map_or(Registration::Missing, |text| {
-            registration_of(&text, &paths.exe().to_string_lossy(), enabled)
+            registration_of(&text, &paths.exe().to_string_lossy(), enabled, Local::now())
         })
     }
 }
@@ -407,34 +417,51 @@ mod tests {
 
     #[test]
     fn registration_follows_enabled_daily_trigger() {
-        use super::super::Registration::{Daily, Missing, Off};
-        assert_eq!(registration_of(&built(), EXE, true), Daily(at()));
+        use super::super::Registration::{Daily, Missing, NotDaily};
+        use chrono::{Local, TimeZone};
+        let now = Local.with_ymd_and_hms(2026, 12, 22, 9, 0, 0).unwrap();
+        let state = |xml: &str, enabled: bool| registration_of(xml, EXE, enabled, now);
+        let six_45 = NaiveTime::from_hms_opt(6, 45, 0).unwrap();
+        assert_eq!(state(&built(), true), Daily(at()));
         assert_eq!(
-            registration_of(&built(), r"C:\other\GarminBox.exe", true),
+            registration_of(&built(), r"C:\other\GarminBox.exe", true, now),
             Missing
         );
         // 작업 스케줄러에서 작업 전체를 '사용 안 함'
-        assert_eq!(registration_of(&built(), EXE, false), Off);
+        assert_eq!(state(&built(), false), NotDaily);
         // 작업은 켠 채 트리거만 '사용 안 함'
         let trigger_off = built().replace(
             "<CalendarTrigger>",
             "<CalendarTrigger><Enabled>false</Enabled>",
         );
-        assert_eq!(registration_of(&trigger_off, EXE, true), Off);
-        // 매일이 아닌 트리거
+        assert_eq!(state(&trigger_off, true), NotDaily);
+        // 매일이 아닌 트리거(켜져 있으면 그 주기로 돈다)
         let weekly = built().replace(
             "<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>",
             "<ScheduleByWeek><WeeksInterval>1</WeeksInterval><DaysOfWeek><Monday /></DaysOfWeek></ScheduleByWeek>",
         );
-        assert_eq!(registration_of(&weekly, EXE, true), Off);
+        assert_eq!(state(&weekly, true), NotDaily);
         let every_other_day = built().replace("<DaysInterval>1<", "<DaysInterval>2<");
-        assert_eq!(registration_of(&every_other_day, EXE, true), Off);
+        assert_eq!(state(&every_other_day, true), NotDaily);
         // '표준 시간대 간 동기화'를 켜면 시각 뒤에 오프셋이 붙는다
         let synced = built().replace("T09:10:00<", "T06:45:00+09:00<");
-        assert_eq!(
-            registration_of(&synced, EXE, true),
-            Daily(NaiveTime::from_hms_opt(6, 45, 0).unwrap())
+        assert_eq!(state(&synced, true), Daily(six_45));
+        // 종료 시각(EndBoundary)이 지난 트리거로는 시작하지 않는다. 오프셋이 없으면 현지 시각이다
+        let ending = |end: &str| {
+            built().replace(
+                "</StartBoundary>",
+                &format!("</StartBoundary><EndBoundary>{end}</EndBoundary>"),
+            )
+        };
+        assert_eq!(state(&ending("2026-12-22T08:59:00"), true), NotDaily);
+        assert_eq!(state(&ending("2026-10-30T00:00:00+09:00"), true), NotDaily);
+        assert_eq!(state(&ending("2026-12-22T09:01:00"), true), Daily(at()));
+        // 만료된 트리거 뒤의 유효한 매일 트리거가 실제 실행 시각이다
+        let later = ending("2026-10-30T00:00:00").replace(
+            "</Triggers>",
+            "<CalendarTrigger><StartBoundary>2026-10-29T06:45:00</StartBoundary><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger></Triggers>",
         );
+        assert_eq!(state(&later, true), Daily(six_45));
     }
 
     #[test]
