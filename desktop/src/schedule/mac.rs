@@ -74,11 +74,22 @@ pub fn register_with(
     at: NaiveTime,
     launchctl: &dyn Fn(&[&str]) -> Output,
 ) -> Result<ScheduleOutcome, String> {
-    unregister_with(paths, launchctl)?; // 이미 등록된 이름은 bootstrap이 거부한다
+    install_with(paths, at, launchctl).inspect_err(|_| {
+        let _ = fs::remove_file(agent(paths)); // 실패로 알렸는데 다음 로그인 때 등록되지 않게
+    })
+}
+
+/// 실패해도 plist를 지우지 않는다: 예전 설치 전환은 실패하면 예전 plist로 되돌려 다음 실행에서 다시 등록한다.
+fn install_with(
+    paths: &Paths,
+    at: NaiveTime,
+    launchctl: &dyn Fn(&[&str]) -> Output,
+) -> Result<ScheduleOutcome, String> {
+    launchctl(&["bootout", &format!("{}/{LABEL}", domain())]); // 이미 등록된 이름은 bootstrap이 거부한다. 없으면 실패하지만 괜찮다
     let agent = agent(paths);
     let failed = |error: io::Error| format!("자동 실행을 등록하지 못했습니다: {error}");
     fs::create_dir_all(agent.parent().unwrap()).map_err(failed)?;
-    fs::write(&agent, agent_plist(&paths.exe(), at)).map_err(failed)?;
+    replace(&agent, &agent_plist(&paths.exe(), at)).map_err(failed)?;
     let target = agent.to_string_lossy();
     let mut last = String::new();
     for attempt in 0..10 {
@@ -96,8 +107,15 @@ pub fn register_with(
         }
         last = stderr(&done);
     }
-    let _ = fs::remove_file(&agent); // 실패로 알렸는데 다음 로그인 때 등록되지 않게
     Err(format!("자동 실행을 등록하지 못했습니다: {last}"))
+}
+
+/// 임시 파일에 쓰고 이름을 바꿔, 중간에 끝나도 예전 파일이나 새 파일 중 하나는 남게 한다.
+/// 임시 파일은 점으로 시작하고 .plist로 끝나지 않아 launchd가 읽지 않는다.
+fn replace(path: &Path, text: &str) -> io::Result<()> {
+    let temp = path.with_file_name(".garmin-box.plist.tmp");
+    fs::write(&temp, text)?;
+    fs::rename(&temp, path)
 }
 
 pub fn unregister(paths: &Paths) -> Result<(), String> {
@@ -115,13 +133,19 @@ fn unregister_with(paths: &Paths, launchctl: &dyn Fn(&[&str]) -> Output) -> Resu
 }
 
 pub fn is_registered(_paths: &Paths) -> bool {
-    loaded(&launchctl)
-}
-
-fn loaded(launchctl: &dyn Fn(&[&str]) -> Output) -> bool {
     launchctl(&["print", &format!("{}/{LABEL}", domain())])
         .status
         .success()
+}
+
+/// launchd에 올라간 작업이 이 실행 파일을 돌리는지. bootout이 실패하면 같은 이름으로 예전 작업이 남아 있을 수 있다.
+fn runs_ours(paths: &Paths, launchctl: &dyn Fn(&[&str]) -> Output) -> bool {
+    let printed = launchctl(&["print", &format!("{}/{LABEL}", domain())]);
+    let program = format!("program = {}", paths.exe().to_string_lossy());
+    printed.status.success()
+        && String::from_utf8_lossy(&printed.stdout)
+            .lines()
+            .any(|line| line.trim_start() == program)
 }
 
 /// 터미널 설치(setup_mac.sh)에서 넘어온 경우를 정리한다. 작업 잠금을 잡은 상태에서 부른다.
@@ -133,6 +157,7 @@ pub fn migrate_legacy(paths: &Paths) -> Result<(), String> {
 /// 지운다. 등록돼 있지 않았으면 등록하지 않는다. 다시 등록한 뒤에는 plist가 새 실행 파일을 가리켜 다음 실행에서 건너뛴다.
 /// 등록에 실패하면 예전 plist를 되돌려 두어, 다음 로그인에는 예전 예약이 돌고 다음 실행에서 다시 등록한다.
 /// 예전 파일이 남아 있으면 전환이 끝나지 않은 것이다: 새 plist를 쓰고 bootstrap 전에 끝났을 수 있어 실제 등록을 확인한다.
+/// plist는 지우지 않고 바꿔 쓰기만 해, 어느 순간에 끝나도 다음 실행이 다시 등록할 근거가 디스크에 남는다.
 pub fn migrate_legacy_with(
     paths: &Paths,
     launchctl: &dyn Fn(&[&str]) -> Output,
@@ -145,14 +170,14 @@ pub fn migrate_legacy_with(
     let launcher = paths.home().join("Applications/garmin-box.command");
     let migrating = app.exists() || launcher.exists();
     if let Ok(old) = fs::read_to_string(agent(paths))
-        && (!old.contains(&ours) || (migrating && !loaded(launchctl)))
-        && let Err(error) = register_with(
+        && (!old.contains(&ours) || (migrating && !runs_ours(paths, launchctl)))
+        && let Err(error) = install_with(
             paths,
             super::parse_time(&load_settings(paths).schedule_time),
             launchctl,
         )
     {
-        let _ = fs::write(agent(paths), old); // 되돌리지 못해도 설정 창의 '자동 실행 등록'으로 다시 등록할 수 있다
+        let _ = replace(&agent(paths), &old); // 되돌리지 못해도 plist는 남아 다음 실행에서 다시 등록한다
         return Err(error);
     }
     let failed = |error: io::Error| format!("예전 설치를 정리하지 못했습니다: {error}");
@@ -379,12 +404,41 @@ mod tests {
         assert!(!launcher.exists());
     }
 
-    /// 새 plist를 쓰고 bootstrap 전에 끝났으면(강제 종료) 예전 파일이 남은 동안은 실제 등록 여부를 보고 다시 등록한다
+    /// 예전 plist를 지운 뒤 새 plist를 쓰기 전에 끝나면(강제 종료) 다음 실행은 등록을 건너뛰고 예전 파일만 지운다.
+    /// 새 파일을 만들 수 없게 막은 폴더(ACL)로 '지운 채 멈춘' 상태를 드러낸다: 실패해도 plist는 디스크에 남아야 한다
+    #[test]
+    fn reregistration_never_leaves_launch_agents_without_plist() {
+        let (_root, paths) = profile();
+        let launcher = legacy(&paths, true);
+        let old = fs::read_to_string(agent(&paths)).unwrap();
+        let dir = agent(&paths).parent().unwrap().to_path_buf();
+        let chmod = |args: &[&str]| {
+            assert!(
+                Command::new("/bin/chmod")
+                    .args(args)
+                    .arg(&dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            )
+        };
+        chmod(&["+a", "everyone deny add_file"]);
+        let result = migrate_legacy_with(&paths, &|_| output(0, ""));
+        chmod(&["-N"]);
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(agent(&paths)).unwrap(), old);
+        assert!(paths.state().join("app/setup_mac.py").exists());
+        assert!(launcher.exists());
+    }
+
+    /// 새 plist를 쓰고 bootstrap 전에 끝났으면(강제 종료) 예전 파일이 남은 동안은 launchd에 올라간 작업이
+    /// 새 실행 파일을 돌리는지 보고 아니면 다시 등록한다. bootout이 실패해 예전 작업이 남은 경우도 같다
     #[test]
     fn interrupted_migration_checks_launchd_while_legacy_files_remain() {
         for (loaded, expected) in [
-            (false, vec!["print", "bootout", "bootstrap"]),
-            (true, vec!["print"]),
+            (None, vec!["print", "bootout", "bootstrap"]),
+            (Some(false), vec!["print", "bootout", "bootstrap"]),
+            (Some(true), vec!["print"]),
         ] {
             let (_root, paths) = profile();
             let launcher = legacy(&paths, true);
@@ -396,17 +450,25 @@ mod tests {
             let calls = RefCell::new(Vec::new());
             migrate_legacy_with(&paths, &|args| {
                 calls.borrow_mut().push(args[0].to_string());
-                output(
-                    if args[0] == "print" && !loaded {
-                        113
-                    } else {
-                        0
+                match (args[0], loaded) {
+                    ("print", None) => output(113, ""),
+                    ("print", Some(ours)) => Output {
+                        stdout: format!(
+                            "gui/501/garmin-box = {{\n\tprogram = {}\n}}\n",
+                            if ours {
+                                paths.exe().display().to_string()
+                            } else {
+                                "/old/runtime/python/bin/python3".into()
+                            }
+                        )
+                        .into_bytes(),
+                        ..output(0, "")
                     },
-                    "",
-                )
+                    _ => output(0, ""),
+                }
             })
             .unwrap();
-            assert_eq!(*calls.borrow(), expected, "loaded={loaded}");
+            assert_eq!(*calls.borrow(), expected, "loaded={loaded:?}");
             assert!(!paths.state().join("app").exists());
             assert!(!launcher.exists());
         }
