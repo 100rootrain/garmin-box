@@ -4,5 +4,7 @@ __pycache__/
 .env
 build/out/
 src/GarminBox/payload/
+desktop/target/
+.superpowers/
 bin/
 obj/

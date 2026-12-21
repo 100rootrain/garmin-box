@@ -1,4 +1,4 @@
-"""Exercise the relocated Windows runtime without Garmin credentials or a remote DB."""
+"""Exercise the relocated bundled runtime (Windows or Mac) without Garmin credentials or a remote DB."""
 import argparse
 import importlib
 import json
@@ -8,6 +8,7 @@ import platform
 import sqlite3
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import unittest
 from importlib.metadata import version
@@ -58,7 +59,7 @@ with tempfile.TemporaryDirectory(prefix="garmin-bundle-db-") as temporary:
         db.commit()
         assert db.execute("select distance from activities where activity_id=1").fetchone()[0] == 1.25
 report["checks"].append("garmindb_config_sqlalchemy_sqlite_roundtrip")
-cli = Path(sys.executable).parent / "Scripts" / "garmindb_cli.py"
+cli = Path(sysconfig.get_path("scripts")) / "garmindb_cli.py"  # Windows는 Scripts, Mac은 bin
 result = subprocess.run([sys.executable, "-I", "-X", "utf8", str(cli), "--help"], capture_output=True, text=True, encoding="utf-8", timeout=60)
 assert result.returncode == 0 and "--activities" in result.stdout
 report["checks"].append("garmindb_cli_help")

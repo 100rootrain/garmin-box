@@ -1,4 +1,4 @@
-# 배포 승인 목록. 검증 기록의 windows-runtime-requirements.txt에서 시작했다. 바꾸면 Windows 번들 검증을 다시 한다. setup_mac.sh도 이 목록을 쓴다.
+# 배포 승인 목록. 검증 기록의 windows-runtime-requirements.txt에서 시작했다. Windows·Mac 런타임이 함께 쓴다(build/build-runtime.ps1). 바꾸면 두 OS에서 묶음 검증을 다시 한다.
 cached-property==2.0.1
 certifi==2026.10.23
 cffi==2.1.1
