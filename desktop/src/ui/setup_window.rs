@@ -36,7 +36,7 @@ use crate::config_files::{
 };
 use crate::paths::{Paths, preflight};
 use crate::runner::{Event, Launch, Mode, RunOptions, RunResult, run_recorded};
-use crate::schedule::parse_time;
+use crate::schedule::{Registration, parse_time};
 use crate::secret;
 
 const SAVED_HINT: &str = "저장됨 (바꿀 때만 입력)";
@@ -126,8 +126,8 @@ pub struct SetupWindow {
     status: Option<(Tone, String)>,
     settings: Settings,
     recent: Vec<String>,
-    /// 켜져 있는 예약이 실제로 도는 시각. 칸의 시각은 저장한 희망 시각이다
-    registered: Option<NaiveTime>,
+    /// 예약 작업의 실제 상태와 시각. 칸의 시각은 저장한 희망 시각이다
+    registered: Registration,
     progress: Vec<String>,
     progress_scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
@@ -181,7 +181,7 @@ impl SetupWindow {
                 }
             },
         ));
-        let registered = machine.registered_at(&paths);
+        let registered = machine.registration(&paths);
         let mut this = SetupWindow {
             paths,
             machine,
@@ -368,7 +368,7 @@ impl SetupWindow {
             this.update_in(cx, |this, window, cx| {
                 drop(held);
                 this.busy = false;
-                this.registered = this.machine.registered_at(&this.paths); // 예전 설치 전환이 예약을 다시 등록했을 수 있다
+                this.registered = this.machine.registration(&this.paths); // 예전 설치 전환이 예약을 다시 등록했을 수 있다
                 let deployed = result.is_ok();
                 match result {
                     Ok(()) => {
@@ -647,7 +647,7 @@ impl SetupWindow {
         match message {
             Message::Deployed => {
                 self.deploy_pending = false;
-                self.registered = self.machine.registered_at(&self.paths); // 예전 설치 전환이 예약을 다시 등록했을 수 있다
+                self.registered = self.machine.registration(&self.paths); // 예전 설치 전환이 예약을 다시 등록했을 수 있다
             }
             Message::Prepared => {
                 if let Some(running) = &mut self.running {
@@ -941,7 +941,7 @@ impl SetupWindow {
             Ok(()) => self.show(Tone::Success, "자동 실행을 해제했습니다."),
             Err(why) => self.show(Tone::Failure, why),
         }
-        self.registered = self.machine.registered_at(&self.paths);
+        self.registered = self.machine.registration(&self.paths);
     }
 
     /// 등록하고 다음 실행 시각을 글로 돌려준다. 실패하면 까닭.
@@ -954,7 +954,7 @@ impl SetupWindow {
             Ok(outcome) => Err(outcome.message),
             Err(error) => Err(error),
         };
-        self.registered = self.machine.registered_at(&self.paths);
+        self.registered = self.machine.registration(&self.paths);
         self.show_recent();
         result
     }
@@ -1062,7 +1062,7 @@ impl Render for SetupWindow {
             deploy_failed: self.deploy_failed,
             checked: self.check.is_some(),
             config_complete: self.settings.config_complete,
-            registered: self.registered.is_some(),
+            registered: self.registered != Registration::Missing, // 꺼진 작업도 앱에서 지울 수 있다
         });
         let link = |id: &'static str, label: &'static str, url: &'static str| {
             Link::new(id).href(url).child(label)
@@ -1163,10 +1163,12 @@ impl Render for SetupWindow {
             };
             (message, color)
         });
-        let schedule = if let Some(at) = self.registered {
-            format!("자동 실행: 매일 {}", at.format("%H:%M"))
-        } else {
-            "자동 실행: 등록되어 있지 않음".to_string()
+        let schedule = match self.registered {
+            Registration::Daily(at) => format!("자동 실행: 매일 {}", at.format("%H:%M")),
+            Registration::Off => {
+                "자동 실행: 꺼져 있음 — 다시 켜려면 '자동 실행 등록'을 누르세요".to_string()
+            }
+            Registration::Missing => "자동 실행: 등록되어 있지 않음".to_string(),
         };
         let actions = v_flex()
             .gap_3()

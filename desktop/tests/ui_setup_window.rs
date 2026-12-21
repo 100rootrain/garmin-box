@@ -8,7 +8,7 @@ use chrono::{NaiveDateTime, NaiveTime};
 use garmin_box::app_lock::{AppLock, LockName};
 use garmin_box::config_files::{Settings, load_settings, parse_env, read_status, save_settings};
 use garmin_box::paths::Paths;
-use garmin_box::schedule::ScheduleOutcome;
+use garmin_box::schedule::{Registration, ScheduleOutcome};
 use garmin_box::ui::machine::Machine;
 use garmin_box::ui::setup_window::SetupWindow;
 use gpui_kit::test::TestWindowExt as _;
@@ -34,7 +34,7 @@ struct FakeMachine {
     /// 예전 설치 전환이 파일 준비 중에 예약을 다시 등록하는 경우
     deploy_registers: bool,
     /// 켜져 있는 예약의 실제 시각
-    registered: Mutex<Option<NaiveTime>>,
+    registered: Mutex<Registration>,
     /// 등록 거절 문구(예전 수동 작업이 켜져 있음 등). 거절하면 예약은 그대로다
     refuse: Option<String>,
 }
@@ -49,7 +49,7 @@ impl Machine for FakeMachine {
     fn deploy(&self, _: &Paths) -> Result<(), String> {
         self.calls.lock().unwrap().push("deploy".into());
         if self.deploy_registers {
-            *self.registered.lock().unwrap() = Some(saved_at()); // 저장된 시각으로 다시 등록한다
+            *self.registered.lock().unwrap() = Registration::Daily(saved_at()); // 저장된 시각으로 다시 등록한다
         }
         self.deploy_error.clone().map_or(Ok(()), Err)
     }
@@ -66,7 +66,7 @@ impl Machine for FakeMachine {
                 next_run: None,
             });
         }
-        *self.registered.lock().unwrap() = Some(at);
+        *self.registered.lock().unwrap() = Registration::Daily(at);
         let next_run = NaiveDateTime::parse_from_str("2026-12-22 09:10", "%Y-%m-%d %H:%M").unwrap();
         Ok(ScheduleOutcome {
             registered: true,
@@ -77,11 +77,11 @@ impl Machine for FakeMachine {
 
     fn unregister(&self, _: &Paths) -> Result<(), String> {
         self.calls.lock().unwrap().push("unregister".into());
-        *self.registered.lock().unwrap() = None;
+        *self.registered.lock().unwrap() = Registration::Missing;
         Ok(())
     }
 
-    fn registered_at(&self, _: &Paths) -> Option<NaiveTime> {
+    fn registration(&self, _: &Paths) -> Registration {
         *self.registered.lock().unwrap()
     }
 }
@@ -509,7 +509,7 @@ fn deploy_failure_disables_everything(cx: &mut TestAppContext) {
         },
     );
     saved(&env);
-    *env.machine.registered.lock().unwrap() = Some(saved_at());
+    *env.machine.registered.lock().unwrap() = Registration::Daily(saved_at());
     let handle = open(cx, &env);
     assert_eq!(
         label(cx, handle, "status"),
@@ -625,7 +625,7 @@ fn register_waits_for_deferred_deploy(cx: &mut TestAppContext) {
 
 fn registered_machine() -> FakeMachine {
     FakeMachine {
-        registered: Mutex::new(Some(saved_at())),
+        registered: Mutex::new(Registration::Daily(saved_at())),
         ..Default::default()
     }
 }
@@ -786,6 +786,32 @@ fn unregister_only_when_registered(cx: &mut TestAppContext) {
     assert_eq!(label(cx, handle, "status"), "자동 실행을 해제했습니다.");
     assert!(!enabled(cx, handle, "unregister"));
     assert_eq!(env.machine.calls(), ["deploy", "unregister"]);
+}
+
+/// 작업 스케줄러에서 끄거나 매일이 아니게 바꾼 작업: 상태 줄은 꺼져 있다고 알리고, 해제 버튼으로 앱에서 지울 수 있다
+#[gpui_kit::test]
+fn disabled_task_shows_off_and_can_be_unregistered(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let env = env_with(
+        json!({}),
+        FakeMachine {
+            registered: Mutex::new(Registration::Off),
+            ..Default::default()
+        },
+    );
+    saved(&env);
+    let handle = open(cx, &env);
+    assert_eq!(
+        label(cx, handle, "schedule-line"),
+        "자동 실행: 꺼져 있음 — 다시 켜려면 '자동 실행 등록'을 누르세요"
+    );
+    assert!(enabled(cx, handle, "unregister"));
+    click(cx, handle, "unregister");
+    assert_eq!(env.machine.calls(), ["deploy", "unregister"]);
+    assert_eq!(
+        label(cx, handle, "schedule-line"),
+        "자동 실행: 등록되어 있지 않음"
+    );
 }
 
 #[gpui_kit::test]

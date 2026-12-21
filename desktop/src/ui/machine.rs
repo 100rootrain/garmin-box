@@ -2,14 +2,13 @@
 use chrono::NaiveTime;
 
 use crate::paths::Paths;
-use crate::schedule::ScheduleOutcome;
+use crate::schedule::{Registration, ScheduleOutcome};
 
 pub trait Machine: Send + Sync + 'static {
     fn deploy(&self, paths: &Paths) -> Result<(), String>;
     fn register(&self, paths: &Paths, at: NaiveTime) -> Result<ScheduleOutcome, String>;
     fn unregister(&self, paths: &Paths) -> Result<(), String>;
-    /// 켜져 있는 예약이 실제로 도는 시각. 없거나 꺼져 있으면 None
-    fn registered_at(&self, paths: &Paths) -> Option<NaiveTime>;
+    fn registration(&self, paths: &Paths) -> Registration;
 }
 
 pub struct RealMachine;
@@ -27,7 +26,7 @@ impl Machine for RealMachine {
         crate::schedule::unregister(paths)
     }
 
-    fn registered_at(&self, paths: &Paths) -> Option<NaiveTime> {
-        crate::schedule::registered_at(paths)
+    fn registration(&self, paths: &Paths) -> Registration {
+        crate::schedule::registration(paths)
     }
 }

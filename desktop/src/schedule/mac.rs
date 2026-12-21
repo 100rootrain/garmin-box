@@ -133,11 +133,15 @@ fn unregister_with(paths: &Paths, launchctl: &dyn Fn(&[&str]) -> Output) -> Resu
 }
 
 // shortcut: 시각은 plist가 아니라 저장한 설정에서 읽는다. Mac 등록은 bootout 뒤에 실패하면 작업이 내려가 어긋나기 어렵다. 어긋나는 경우가 생기면 plist의 StartCalendarInterval을 읽는다
-pub fn registered_at(paths: &Paths) -> Option<NaiveTime> {
-    launchctl(&["print", &format!("{}/{LABEL}", domain())])
+pub fn registration(paths: &Paths) -> super::Registration {
+    if launchctl(&["print", &format!("{}/{LABEL}", domain())])
         .status
         .success()
-        .then(|| super::parse_time(&load_settings(paths).schedule_time))
+    {
+        super::Registration::Daily(super::parse_time(&load_settings(paths).schedule_time))
+    } else {
+        super::Registration::Missing
+    }
 }
 
 /// launchd에 올라간 작업이 이 실행 파일을 돌리는지. bootout이 실패하면 같은 이름으로 예전 작업이 남아 있을 수 있다.

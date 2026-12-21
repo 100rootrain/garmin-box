@@ -20,6 +20,18 @@ pub struct ScheduleOutcome {
     pub next_run: Option<NaiveDateTime>,
 }
 
+/// 이 앱의 예약 작업 상태. 화면의 해제 버튼은 작업이 있으면, 상태 줄은 실제로 매일 도는 시각을 따른다
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Registration {
+    /// 이 실행 파일의 작업이 없다
+    #[default]
+    Missing,
+    /// 작업은 있지만 돌지 않거나 매일 돌지 않는다(작업 스케줄러에서 작업·트리거를 끄거나 바꿈)
+    Off,
+    /// 매일 이 시각에 돈다
+    Daily(NaiveTime),
+}
+
 pub fn register(paths: &Paths, at: NaiveTime) -> Result<ScheduleOutcome, String> {
     os::register(paths, at)
 }
@@ -28,9 +40,8 @@ pub fn unregister(paths: &Paths) -> Result<(), String> {
     os::unregister(paths)
 }
 
-/// 켜져 있는 이 앱의 예약이 실제로 도는 시각. 없거나 꺼져 있으면 None
-pub fn registered_at(paths: &Paths) -> Option<NaiveTime> {
-    os::registered_at(paths)
+pub fn registration(paths: &Paths) -> Registration {
+    os::registration(paths)
 }
 
 /// 오늘 시각이 지났으면 내일

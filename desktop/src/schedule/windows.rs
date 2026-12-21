@@ -3,6 +3,8 @@
 use chrono::{NaiveDate, NaiveTime};
 use roxmltree::{Document, Node};
 
+use super::Registration;
+
 pub const TASK_NAME: &str = "garmin-box";
 const NS: &str = "http://schemas.microsoft.com/windows/2004/02/mit/task";
 
@@ -121,14 +123,36 @@ pub fn is_ours(xml: &str, exe: &str) -> bool {
         .any(|(command, _)| expand_env(command).to_lowercase() == exe.to_lowercase())
 }
 
-/// 이 실행 파일의 켜진 작업이면 실제 실행 시각(첫 StartBoundary의 시:분). 등록이 거절돼도 작업은 이 시각에 돈다
-pub fn registered_time(xml: &str, exe: &str, enabled: bool) -> Option<NaiveTime> {
-    if !enabled || !is_ours(xml, exe) {
-        return None;
+/// 다시 읽은 정의로 본 이 실행 파일 작업의 상태. 켜진 매일(DaysInterval 1) 트리거의 시:분이 실제 실행 시각이다:
+/// 등록이 거절돼도 작업은 이 시각에 돈다. 작업이나 트리거가 꺼졌거나 매일 트리거가 없으면 Off
+pub fn registration_of(xml: &str, exe: &str, enabled: bool) -> Registration {
+    if !is_ours(xml, exe) {
+        return Registration::Missing;
     }
-    let document = Document::parse(xml).ok()?;
-    let (_, time) = first_text(&document, "StartBoundary")?.split_once('T')?;
-    NaiveTime::parse_from_str(time.get(..5)?, "%H:%M").ok()
+    let Ok(document) = Document::parse(xml) else {
+        return Registration::Off;
+    };
+    fn text<'a>(node: Option<Node<'a, '_>>) -> Option<&'a str> {
+        node?.text().map(str::trim)
+    }
+    let daily = document
+        .descendants()
+        .filter(|node| node.has_tag_name((NS, "CalendarTrigger")))
+        .filter(|trigger| {
+            text(child(Some(*trigger), "Enabled")).is_none_or(|on| on.eq_ignore_ascii_case("true"))
+                && text(child(
+                    child(Some(*trigger), "ScheduleByDay"),
+                    "DaysInterval",
+                )) == Some("1")
+        })
+        .find_map(|trigger| {
+            let (_, time) = text(child(Some(trigger), "StartBoundary"))?.split_once('T')?;
+            NaiveTime::parse_from_str(time.get(..5)?, "%H:%M").ok()
+        });
+    match daily {
+        Some(at) if enabled => Registration::Daily(at),
+        _ => Registration::Off,
+    }
 }
 
 /// 예전 README는 작업 이름을 정하지 않았으므로 실행 동작·인수의 런처 파일명으로 찾는다.
@@ -165,7 +189,7 @@ fn expand_env(text: &str) -> String {
 }
 
 #[cfg(windows)]
-pub use registration::{register, registered_at, unregister};
+pub use registration::{register, registration, unregister};
 
 #[cfg(windows)]
 mod registration {
@@ -181,9 +205,9 @@ mod registration {
     use ::windows::core::{BSTR, Error};
     use chrono::{Local, NaiveTime};
 
-    use super::{TASK_NAME, build_xml, is_legacy_batch, is_ours, problems, registered_time};
+    use super::{TASK_NAME, build_xml, is_legacy_batch, is_ours, problems, registration_of};
     use crate::paths::Paths;
-    use crate::schedule::{ScheduleOutcome, next_run};
+    use crate::schedule::{Registration, ScheduleOutcome, next_run};
 
     pub(super) fn root() -> Result<ITaskFolder, Error> {
         unsafe {
@@ -326,14 +350,19 @@ mod registration {
         Ok(())
     }
 
-    /// 작업 스케줄러에서 '사용 안 함'으로 바꾼 작업은 돌지 않으므로 등록되지 않은 것으로 본다
-    pub fn registered_at(paths: &Paths) -> Option<NaiveTime> {
-        let task = root()
+    /// 읽지 못한 작업은 이 앱의 것인지 알 수 없으므로 없는 것으로 본다
+    pub fn registration(paths: &Paths) -> Registration {
+        let Some(task) = root()
             .and_then(|root| find_task(&root, TASK_NAME))
             .ok()
-            .flatten()?;
+            .flatten()
+        else {
+            return Registration::Missing;
+        };
         let enabled = unsafe { task.Enabled() }.is_ok_and(|on| on.as_bool());
-        registered_time(&xml(&task).ok()?, &paths.exe().to_string_lossy(), enabled)
+        xml(&task).map_or(Registration::Missing, |text| {
+            registration_of(&text, &paths.exe().to_string_lossy(), enabled)
+        })
     }
 }
 
@@ -377,18 +406,34 @@ mod tests {
     }
 
     #[test]
-    fn registered_time_is_the_enabled_tasks_trigger() {
-        assert_eq!(registered_time(&built(), EXE, true), Some(at()));
-        assert_eq!(registered_time(&built(), EXE, false), None); // 작업 스케줄러에서 '사용 안 함'
+    fn registration_follows_enabled_daily_trigger() {
+        use super::super::Registration::{Daily, Missing, Off};
+        assert_eq!(registration_of(&built(), EXE, true), Daily(at()));
         assert_eq!(
-            registered_time(&built(), r"C:\other\GarminBox.exe", true),
-            None
+            registration_of(&built(), r"C:\other\GarminBox.exe", true),
+            Missing
         );
+        // 작업 스케줄러에서 작업 전체를 '사용 안 함'
+        assert_eq!(registration_of(&built(), EXE, false), Off);
+        // 작업은 켠 채 트리거만 '사용 안 함'
+        let trigger_off = built().replace(
+            "<CalendarTrigger>",
+            "<CalendarTrigger><Enabled>false</Enabled>",
+        );
+        assert_eq!(registration_of(&trigger_off, EXE, true), Off);
+        // 매일이 아닌 트리거
+        let weekly = built().replace(
+            "<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>",
+            "<ScheduleByWeek><WeeksInterval>1</WeeksInterval><DaysOfWeek><Monday /></DaysOfWeek></ScheduleByWeek>",
+        );
+        assert_eq!(registration_of(&weekly, EXE, true), Off);
+        let every_other_day = built().replace("<DaysInterval>1<", "<DaysInterval>2<");
+        assert_eq!(registration_of(&every_other_day, EXE, true), Off);
         // '표준 시간대 간 동기화'를 켜면 시각 뒤에 오프셋이 붙는다
         let synced = built().replace("T09:10:00<", "T06:45:00+09:00<");
         assert_eq!(
-            registered_time(&synced, EXE, true),
-            NaiveTime::from_hms_opt(6, 45, 0)
+            registration_of(&synced, EXE, true),
+            Daily(NaiveTime::from_hms_opt(6, 45, 0).unwrap())
         );
     }
 
