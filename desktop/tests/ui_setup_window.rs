@@ -551,6 +551,34 @@ fn registration_is_reread_after_deploy(cx: &mut TestAppContext) {
     }
 }
 
+/// 이전 동기화가 잠금을 잡아 파일 준비를 미룬 동안에는 새 실행 파일이 없다. 그때 등록을 누르면 예약을 건드리지 않고,
+/// 잠금이 풀린 뒤 누르면 준비부터 하고 등록한다
+#[gpui_kit::test]
+fn register_waits_for_deferred_deploy(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let env = env(json!({}));
+    saved(&env);
+    let held = AppLock::try_acquire(&env.paths, LockName::Work)
+        .unwrap()
+        .unwrap();
+    let handle = open(cx, &env);
+    click(cx, handle, "register");
+    assert_eq!(
+        label(cx, handle, "status"),
+        "다른 작업(동기화 또는 설정)이 진행 중입니다. 끝난 뒤 다시 시도하세요."
+    );
+    assert!(env.machine.calls().is_empty());
+    drop(held);
+    click(cx, handle, "register");
+    wait_idle(cx, handle);
+    assert_eq!(env.machine.calls(), ["deploy", "register 07:30"]);
+    assert!(
+        label(cx, handle, "status").starts_with("매일 자동 실행을 등록했습니다."),
+        "{}",
+        label(cx, handle, "status")
+    );
+}
+
 fn registered_machine() -> FakeMachine {
     FakeMachine {
         registered: Mutex::new(true),

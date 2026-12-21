@@ -227,7 +227,7 @@ impl SetupWindow {
                 this.deploy_failed = true;
                 this.show(Tone::Failure, problem);
             }
-            None => this.start_deploy(window, cx),
+            None => this.start_deploy(false, window, cx),
         }
         this
     }
@@ -333,9 +333,11 @@ impl SetupWindow {
     }
 
     /// 시작할 때 프로그램 파일을 준비한다. 동기화 중이면 런타임을 덮어쓰지 않고 다음 작업이 잠금을 잡은 직후로 미룬다.
-    fn start_deploy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// register_after면 미뤘던 준비를 등록 버튼이 하는 것이다: 준비가 끝나면 등록하고, 잠금을 못 잡으면 예약을 건드리지 않는다.
+    fn start_deploy(&mut self, register_after: bool, window: &mut Window, cx: &mut Context<Self>) {
         let held = match AppLock::try_acquire(&self.paths, LockName::Work) {
             Ok(Some(held)) => held,
+            Ok(None) if register_after => return self.show(Tone::Failure, BUSY),
             Ok(None) => {
                 self.deploy_pending = true;
                 self.show(Tone::Info, "동기화가 진행 중입니다. 끝난 뒤 작업을 시작하면 프로그램 파일을 먼저 준비합니다.");
@@ -361,8 +363,12 @@ impl SetupWindow {
                 drop(held);
                 this.busy = false;
                 this.registered = this.machine.is_registered(&this.paths); // 예전 설치 전환이 예약을 다시 등록했을 수 있다
+                let deployed = result.is_ok();
                 match result {
-                    Ok(()) => this.append("프로그램 파일 준비 완료"),
+                    Ok(()) => {
+                        this.deploy_pending = false;
+                        this.append("프로그램 파일 준비 완료");
+                    }
                     Err(error) => {
                         this.deploy_failed = true;
                         this.show(
@@ -373,6 +379,9 @@ impl SetupWindow {
                 }
                 if this.closing && this.close_requested() {
                     return window.remove_window();
+                }
+                if register_after && deployed {
+                    this.on_register(window, cx);
                 }
                 cx.notify();
             })
@@ -888,8 +897,11 @@ impl SetupWindow {
     }
 
     /// 칸에 적힌 시각을 저장한 뒤 등록한다. 시각을 바꿀 때도 이것을 누른다.
-    fn on_register(&mut self, cx: &mut Context<Self>) {
+    fn on_register(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
+        if self.deploy_pending {
+            return self.start_deploy(true, window, cx); // 새 실행 파일이 아직 없다: 그 경로로 예약하면 돌지 않는다
+        }
         let at = self.run_at.read(cx).time();
         let settings = Settings {
             schedule_time: at.format("%H:%M").to_string(),
@@ -1171,7 +1183,7 @@ impl Render for SetupWindow {
                 h_flex()
                     .gap_2()
                     .child(line("schedule-line", schedule, theme.foreground))
-                    .child(Button::new("register").label("자동 실행 등록").disabled(!enabled.register).on_click(cx.listener(|this, _, _, cx| this.on_register(cx))))
+                    .child(Button::new("register").label("자동 실행 등록").disabled(!enabled.register).on_click(cx.listener(|this, _, window, cx| this.on_register(window, cx))))
                     .child(Button::new("unregister").label("자동 실행 해제").disabled(!enabled.unregister).on_click(cx.listener(|this, _, _, cx| this.on_unregister(cx)))),
             );
         let progress = div()
