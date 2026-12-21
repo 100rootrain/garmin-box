@@ -89,7 +89,7 @@ fn install_with(
     let agent = agent(paths);
     let failed = |error: io::Error| format!("자동 실행을 등록하지 못했습니다: {error}");
     fs::create_dir_all(agent.parent().unwrap()).map_err(failed)?;
-    replace(&agent, &agent_plist(&paths.exe(), at)).map_err(failed)?;
+    replace(&agent, agent_plist(&paths.exe(), at)).map_err(failed)?;
     let target = agent.to_string_lossy();
     let mut last = String::new();
     for attempt in 0..10 {
@@ -112,9 +112,9 @@ fn install_with(
 
 /// 임시 파일에 쓰고 이름을 바꿔, 중간에 끝나도 예전 파일이나 새 파일 중 하나는 남게 한다.
 /// 임시 파일은 점으로 시작하고 .plist로 끝나지 않아 launchd가 읽지 않는다.
-fn replace(path: &Path, text: &str) -> io::Result<()> {
+fn replace(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
     let temp = path.with_file_name(".garmin-box.plist.tmp");
-    fs::write(&temp, text)?;
+    fs::write(&temp, contents)?;
     fs::rename(&temp, path)
 }
 
@@ -169,8 +169,21 @@ pub fn migrate_legacy_with(
     let app = paths.state().join("app");
     let launcher = paths.home().join("Applications/garmin-box.command");
     let migrating = app.exists() || launcher.exists();
-    if let Ok(old) = fs::read_to_string(agent(paths))
-        && (!old.contains(&ours) || (migrating && !runs_ours(paths, launchctl)))
+    // 바이트로 읽는다: plutil로 바꾼 바이너리 plist도 예전 예약이고, 되돌릴 때 그대로 써야 한다
+    let old = match fs::read(agent(paths)) {
+        Ok(old) => Some(old),
+        // 읽지 못한 것을 없는 것으로 보면 예약이 남은 채 그 예약이 돌리는 예전 파일을 지운다
+        Err(error) if migrating && error.kind() != io::ErrorKind::NotFound => {
+            return Err(format!(
+                "{} 파일을 읽지 못해 예전 설치를 정리하지 않았습니다: {error}",
+                agent(paths).display()
+            ));
+        }
+        Err(_) => None, // 없으면 등록돼 있지 않았던 것이다. 예전 설치가 없으면 지울 것도 없다
+    };
+    if let Some(old) = old
+        && (!String::from_utf8_lossy(&old).contains(&ours)
+            || (migrating && !runs_ours(paths, launchctl)))
         && let Err(error) = install_with(
             paths,
             super::parse_time(&load_settings(paths).schedule_time),
@@ -208,6 +221,7 @@ mod tests {
     use serde_json::Value;
     use std::cell::RefCell;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
 
     fn parse(plist: &str) -> Value {
@@ -429,6 +443,66 @@ mod tests {
         assert_eq!(fs::read_to_string(agent(&paths)).unwrap(), old);
         assert!(paths.state().join("app/setup_mac.py").exists());
         assert!(launcher.exists());
+    }
+
+    /// plist를 읽지 못하면 없는 것으로 보지 않는다: 그러면 예약이 남은 채 그 예약이 돌리는 예전 파일을 지운다
+    #[test]
+    fn unreadable_plist_stops_migration_and_keeps_legacy_install() {
+        let (_root, paths) = profile();
+        let launcher = legacy(&paths, true);
+        let chmod =
+            |mode| fs::set_permissions(agent(&paths), fs::Permissions::from_mode(mode)).unwrap();
+        chmod(0o000);
+        let error =
+            migrate_legacy_with(&paths, &|_| panic!("launchctl을 부르지 않는다")).unwrap_err();
+        chmod(0o644);
+        assert!(
+            error.contains("파일을 읽지 못해 예전 설치를 정리하지 않았습니다"),
+            "{error}"
+        );
+        assert!(paths.state().join("app/setup_mac.py").exists());
+        assert!(launcher.exists());
+    }
+
+    /// plutil로 바꾼 바이너리 plist도 예전 예약이다. 다시 등록하고, 실패하면 원래 바이트 그대로 되돌린다
+    #[test]
+    fn binary_legacy_plist_is_migrated_and_restored_byte_for_byte() {
+        let (_root, paths) = profile();
+        let launcher = legacy(&paths, true);
+        let at = NaiveTime::from_hms_opt(7, 30, 0).unwrap();
+        fs::write(
+            agent(&paths),
+            agent_plist(Path::new("/old/runtime/python/bin/python3"), at),
+        )
+        .unwrap();
+        let converted = Command::new("/usr/bin/plutil")
+            .args(["-convert", "binary1"])
+            .arg(agent(&paths))
+            .status()
+            .unwrap();
+        assert!(converted.success());
+        let old = fs::read(agent(&paths)).unwrap();
+        migrate_legacy_with(&paths, &|args| {
+            output(
+                if args[0] == "bootstrap" { 5 } else { 0 },
+                "Bootstrap failed: 5\n",
+            )
+        })
+        .unwrap_err();
+        assert_eq!(fs::read(agent(&paths)).unwrap(), old);
+        assert!(launcher.exists());
+
+        let calls = RefCell::new(Vec::new());
+        migrate_legacy_with(&paths, &|args| {
+            calls.borrow_mut().push(args[0].to_string());
+            output(0, "")
+        })
+        .unwrap();
+        assert_eq!(*calls.borrow(), ["bootout", "bootstrap"]);
+        let plist = parse(&fs::read_to_string(agent(&paths)).unwrap());
+        assert_eq!(plist["ProgramArguments"][0], paths.exe().to_str().unwrap());
+        assert!(!paths.state().join("app").exists());
+        assert!(!launcher.exists());
     }
 
     /// 새 plist를 쓰고 bootstrap 전에 끝났으면(강제 종료) 예전 파일이 남은 동안은 launchd에 올라간 작업이
