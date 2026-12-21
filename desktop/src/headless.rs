@@ -1,0 +1,436 @@
+//! 창 없는 동기화 (`--sync [--scheduled]`). GPUI를 시작하지 않아 Mac Dock에 아이콘이 뜨지 않는다.
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Local, NaiveDateTime, NaiveTime};
+use serde_json::Value;
+
+use crate::app_lock::{AppLock, LockName};
+use crate::config_files::{load_settings, read_status};
+use crate::paths::Paths;
+use crate::runner::{Launch, Mode, RunOptions, run_recorded};
+use crate::schedule::parse_time;
+
+/// 로그아웃 등으로 launchd가 끝내라고 하면(SIGTERM·SIGHUP) 하위 프로세스 묶음을 정리하고 실패를 기록한다
+static STOP: AtomicBool = AtomicBool::new(false);
+
+pub fn sync_command(paths: &Paths, scheduled: bool) -> i32 {
+    #[cfg(unix)]
+    {
+        extern "C" fn stop(_: libc::c_int) {
+            STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        unsafe {
+            libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGHUP, stop as *const () as libc::sighandler_t);
+        }
+    }
+    sync_with(
+        paths,
+        &Launch::installed(paths),
+        scheduled,
+        &mut || {
+            wait_for_network(
+                github_reachable,
+                Duration::from_secs(5 * 60),
+                Duration::from_secs(5),
+            )
+        },
+        &mut show,
+    )
+}
+
+/// 수동 실행의 결과 안내. Mac은 터미널에 출력한다.
+#[cfg(not(windows))]
+fn show(message: &str) {
+    println!("{message}");
+}
+
+/// 예약 실행(Mac)은 setup_mac.scheduled 순서를 따른다: 그날 실행했으면 건너뛰고, 네트워크를 기다린 뒤 잠금 안에서
+/// 다시 확인한다. 기다리는 동안 수동 동기화가 끝났으면 실행하지 않고, 연결하지 못해 실패한 것만 다시 한다.
+/// Windows 예약은 작업 스케줄러가 놓친 실행을 보충하므로 Program.Sync처럼 바로 실행한다.
+pub(crate) fn sync_with(
+    paths: &Paths,
+    launch: &Launch,
+    scheduled: bool,
+    wait_network: &mut dyn FnMut(),
+    show: &mut dyn FnMut(&str),
+) -> i32 {
+    let ran_today = || {
+        already_ran(
+            parse_time(&load_settings(paths).schedule_time),
+            Local::now().naive_local(),
+            read_status(paths).as_ref(),
+        )
+    };
+    let catch_up = scheduled && cfg!(not(windows));
+    if catch_up {
+        if ran_today() {
+            return 0;
+        }
+        wait_network();
+    }
+    let held = match AppLock::try_acquire(paths, LockName::Work) {
+        Ok(Some(held)) => held,
+        Ok(None) => {
+            if !scheduled {
+                show("다른 작업(동기화 또는 설정)이 진행 중입니다. 끝난 뒤 다시 실행하세요.");
+            }
+            return 1;
+        }
+        Err(error) => {
+            if !scheduled {
+                show(&error.to_string());
+            }
+            return 1;
+        }
+    };
+    if catch_up
+        && read_status(paths).is_some_and(|status| status["kind"] != "network")
+        && ran_today()
+    {
+        return 0;
+    }
+    let options = RunOptions {
+        prompt: false,
+        ..RunOptions::new(Mode::Sync)
+    };
+    let (_, no_codes) = mpsc::channel();
+    let code = match run_recorded(
+        paths,
+        launch,
+        held.inheritable(),
+        &options,
+        &mut |_| {},
+        &no_codes,
+        &STOP,
+    ) {
+        Ok(result) => result.exit_code,
+        Err(_) => 1, // 문구는 status.json에 남았다
+    };
+    drop(held); // 안내 창이 잠금을 잡고 있지 않게 먼저 푼다
+    if !scheduled {
+        let status = read_status(paths);
+        show(
+            status
+                .as_ref()
+                .and_then(|status| status["message"].as_str())
+                .unwrap_or("결과를 읽지 못했습니다."),
+        );
+    }
+    code
+}
+
+/// 가장 최근 예정 시각 뒤에 끝난 실행(성공·실패 무관)이 있는지. now는 현지 시각이다.
+pub fn already_ran(at: NaiveTime, now: NaiveDateTime, status: Option<&Value>) -> bool {
+    let mut due = now.date().and_time(at);
+    if due > now {
+        due -= chrono::Duration::days(1);
+    }
+    let Some(finished) = status
+        .and_then(|status| status["finished_at"].as_str())
+        .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+    else {
+        return false;
+    };
+    let finished = finished.with_timezone(&Local).naive_local();
+    due <= finished && finished <= now
+}
+
+/// 잠자기에서 깨어나거나 로그인한 직후에는 Wi-Fi가 아직 없다. 최대 max 기다리고, 그래도 없으면 실행해 실패를 기록한다.
+pub fn wait_for_network(mut reachable: impl FnMut() -> bool, max: Duration, pause: Duration) {
+    let until = Instant::now() + max;
+    while Instant::now() < until {
+        if reachable() {
+            return;
+        }
+        std::thread::sleep(pause);
+    }
+}
+
+fn github_reachable() -> bool {
+    ("api.github.com", 443)
+        .to_socket_addrs()
+        .is_ok_and(|mut addresses| {
+            addresses
+                .any(|address| TcpStream::connect_timeout(&address, Duration::from_secs(5)).is_ok())
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config_files::{Settings, save_settings};
+    use chrono::{Local, TimeZone, Utc};
+    use serde_json::json;
+    use std::cell::Cell;
+    use std::fs;
+    use std::path::Path;
+    use std::time::Instant;
+
+    fn at(hour: u32, minute: u32) -> NaiveTime {
+        NaiveTime::from_hms_opt(hour, minute, 0).unwrap()
+    }
+
+    fn day(d: u32, hour: u32, minute: u32) -> NaiveDateTime {
+        chrono::NaiveDate::from_ymd_opt(2026, 12, d)
+            .unwrap()
+            .and_time(at(hour, minute))
+    }
+
+    /// 현지 시각을 Python isoformat처럼 시간대를 붙여 적는다
+    fn finished(local: NaiveDateTime) -> Value {
+        json!({ "finished_at": Local.from_local_datetime(&local).earliest().unwrap().to_rfc3339() })
+    }
+
+    #[test]
+    fn runs_only_when_latest_due_time_was_missed() {
+        assert!(already_ran(
+            at(9, 10),
+            day(21, 10, 0),
+            Some(&finished(day(21, 9, 30)))
+        ));
+        assert!(!already_ran(
+            at(9, 10),
+            day(21, 10, 0),
+            Some(&finished(day(21, 9, 0)))
+        )); // 오늘 예정 시각 전
+        assert!(!already_ran(
+            at(9, 10),
+            day(21, 10, 0),
+            Some(&finished(day(20, 23, 0)))
+        ));
+        assert!(already_ran(
+            at(9, 10),
+            day(21, 8, 0),
+            Some(&finished(day(20, 12, 0)))
+        )); // 오늘 시각 전이면 어제 예정분
+        assert!(!already_ran(
+            at(9, 10),
+            day(21, 8, 0),
+            Some(&finished(day(20, 9, 0)))
+        ));
+    }
+
+    #[test]
+    fn future_or_broken_record_does_not_block_runs() {
+        assert!(!already_ran(
+            at(9, 10),
+            day(21, 10, 0),
+            Some(&finished(day(21, 11, 0)))
+        ));
+        for status in [
+            json!({}),
+            json!({"finished_at": "어제"}),
+            json!({"finished_at": 3}),
+            json!([1]),
+        ] {
+            assert!(
+                !already_ran(at(9, 10), day(21, 10, 0), Some(&status)),
+                "{status}"
+            );
+        }
+        assert!(!already_ran(at(9, 10), day(21, 10, 0), None));
+    }
+
+    #[test]
+    fn other_timezone_record_is_read_as_local() {
+        let local = Local
+            .from_local_datetime(&day(21, 9, 30))
+            .earliest()
+            .unwrap();
+        let utc = json!({ "finished_at": local.with_timezone(&Utc).to_rfc3339() });
+        assert!(utc["finished_at"].as_str().unwrap().ends_with("+00:00"));
+        assert!(already_ran(at(9, 10), day(21, 10, 0), Some(&utc)));
+    }
+
+    #[test]
+    fn network_wait_stops_when_reachable_or_after_max() {
+        let calls = Cell::new(0);
+        wait_for_network(
+            || {
+                calls.set(calls.get() + 1);
+                calls.get() == 3
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        );
+        assert_eq!(calls.get(), 3);
+        let started = Instant::now();
+        wait_for_network(
+            || false,
+            Duration::from_millis(50),
+            Duration::from_millis(5),
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(50)
+                && started.elapsed() < Duration::from_secs(2)
+        );
+    }
+
+    struct Profile {
+        _root: tempfile::TempDir,
+        paths: Paths,
+        launch: Launch,
+    }
+
+    /// 받은 인수를 argv.txt에 남기고, 현재 시각으로 상태를 쓰고 exit_code로 끝나는 run_batch 대역
+    fn profile(schedule_time: &str, exit_code: i32) -> Profile {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&root.path().join("home"), &root.path().join("state"));
+        fs::create_dir_all(paths.state()).unwrap();
+        save_settings(
+            &paths,
+            &Settings {
+                schedule_time: schedule_time.into(),
+                config_complete: true,
+            },
+        )
+        .unwrap();
+        let script = root.path().join("run_batch.py");
+        fs::write(
+            &script,
+            format!(
+                "import datetime, json, pathlib, sys\nstate = pathlib.Path({state:?})\n(state / 'argv.txt').write_text(' '.join(sys.argv[1:]))\n(state / 'status.json').write_text(json.dumps({{'finished_at': datetime.datetime.now().astimezone().isoformat(timespec='seconds'), 'result': 'x', 'message': '동기화 결과 문구'}}))\nsys.exit({exit_code})\n",
+                state = paths.state().display().to_string()
+            ),
+        )
+        .unwrap();
+        let python = crate::test_support::python().get_program().into();
+        Profile {
+            _root: root,
+            paths,
+            launch: Launch { python, script },
+        }
+    }
+
+    fn ran(p: &Profile) -> Option<String> {
+        fs::read_to_string(p.paths.state().join("argv.txt")).ok()
+    }
+
+    fn minute_ago() -> String {
+        (Local::now() - chrono::Duration::minutes(1))
+            .format("%H:%M")
+            .to_string()
+    }
+
+    fn write_status(path: &Path, status: Value) {
+        fs::write(path, status.to_string()).unwrap();
+    }
+
+    #[test]
+    fn scheduled_run_waits_for_network_and_never_prompts() {
+        let _serial = crate::test_support::serial();
+        let p = profile(&minute_ago(), 3);
+        let waited = Cell::new(false);
+        let code = sync_with(
+            &p.paths,
+            &p.launch,
+            true,
+            &mut || waited.set(true),
+            &mut |_| panic!("예약 실행은 알리지 않는다"),
+        );
+        assert_eq!(code, 3);
+        assert!(waited.get());
+        assert_eq!(ran(&p).unwrap(), "--await-start sync --no-prompt");
+    }
+
+    #[test]
+    fn scheduled_run_does_nothing_when_already_ran() {
+        let _serial = crate::test_support::serial();
+        let p = profile(&minute_ago(), 0);
+        write_status(
+            &p.paths.status(),
+            json!({"finished_at": Local::now().to_rfc3339(), "result": "failed"}),
+        );
+        let code = sync_with(
+            &p.paths,
+            &p.launch,
+            true,
+            &mut || panic!("기다리지 않는다"),
+            &mut |_| {},
+        );
+        assert_eq!(code, 0);
+        assert_eq!(ran(&p), None);
+    }
+
+    #[test]
+    fn manual_sync_during_network_wait_replaces_the_scheduled_run_unless_it_had_no_network() {
+        let _serial = crate::test_support::serial();
+        for (status, runs) in [
+            (json!({"result": "success"}), false),
+            (json!({"result": "reauth", "kind": "reauth"}), false),
+            (json!({"result": "failed", "kind": "rate_limit"}), false),
+            (json!({"result": "failed", "kind": "network"}), true),
+        ] {
+            let p = profile(&minute_ago(), 0);
+            let mut manual = status.clone();
+            manual["finished_at"] = json!(Local::now().to_rfc3339());
+            let code = sync_with(
+                &p.paths,
+                &p.launch,
+                true,
+                &mut || write_status(&p.paths.status(), manual.clone()),
+                &mut |_| {},
+            );
+            assert_eq!(code, 0);
+            assert_eq!(ran(&p).is_some(), runs, "{status}");
+        }
+    }
+
+    #[test]
+    fn manual_sync_prints_result_and_returns_code() {
+        let _serial = crate::test_support::serial();
+        let p = profile(&minute_ago(), 4);
+        write_status(
+            &p.paths.status(),
+            json!({"finished_at": Local::now().to_rfc3339(), "result": "success"}),
+        ); // 수동은 그날 실행 여부를 보지 않는다
+        let mut shown = Vec::new();
+        let code = sync_with(
+            &p.paths,
+            &p.launch,
+            false,
+            &mut || panic!("수동은 네트워크를 기다리지 않는다"),
+            &mut |m| shown.push(m.to_string()),
+        );
+        assert_eq!(code, 4);
+        assert_eq!(ran(&p).unwrap(), "--await-start sync --no-prompt");
+        assert_eq!(shown, ["동기화 결과 문구"]);
+    }
+
+    #[test]
+    fn busy_lock_skips_and_tells_manual_user() {
+        let _serial = crate::test_support::serial();
+        let p = profile(&minute_ago(), 0);
+        let _held =
+            crate::app_lock::AppLock::try_acquire(&p.paths, crate::app_lock::LockName::Work)
+                .unwrap()
+                .unwrap();
+        let mut shown = Vec::new();
+        assert_eq!(
+            sync_with(&p.paths, &p.launch, false, &mut || {}, &mut |m| shown
+                .push(m.to_string())),
+            1
+        );
+        assert_eq!(
+            shown,
+            ["다른 작업(동기화 또는 설정)이 진행 중입니다. 끝난 뒤 다시 실행하세요."]
+        );
+        assert_eq!(ran(&p), None);
+    }
+
+    #[test]
+    fn next_run_is_tomorrow_once_today_has_passed() {
+        assert_eq!(
+            crate::schedule::next_run(at(9, 10), day(21, 8, 0)),
+            day(21, 9, 10)
+        );
+        assert_eq!(
+            crate::schedule::next_run(at(9, 10), day(21, 9, 10)),
+            day(22, 9, 10)
+        );
+    }
+}

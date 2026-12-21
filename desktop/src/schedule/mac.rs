@@ -1,0 +1,347 @@
+//! LaunchAgent `garmin-box`. 규칙은 setup_mac.register와 같고, 실행 대상만 상태 폴더의 GarminBox 복사본이다.
+use std::fs;
+use std::io;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Output};
+use std::time::Duration;
+
+use chrono::{NaiveTime, Timelike};
+
+use super::ScheduleOutcome;
+use crate::config_files::load_settings;
+use crate::paths::Paths;
+
+pub const LABEL: &str = "garmin-box";
+
+pub fn agent(paths: &Paths) -> PathBuf {
+    paths.home().join("Library/LaunchAgents/garmin-box.plist")
+}
+
+/// 정해진 시각과 로그인 때 실행한다. 꺼져 있어 놓친 실행은 로그인 때 보충된다(그날 실행 여부는 headless가 판단).
+pub fn agent_plist(exe: &Path, at: NaiveTime) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{LABEL}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{}</string>
+		<string>--sync</string>
+		<string>--scheduled</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartCalendarInterval</key>
+	<dict>
+		<key>Hour</key>
+		<integer>{}</integer>
+		<key>Minute</key>
+		<integer>{}</integer>
+	</dict>
+</dict>
+</plist>
+"#,
+        escape(&exe.to_string_lossy()),
+        at.hour(),
+        at.minute()
+    )
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn domain() -> String {
+    format!("gui/{}", unsafe { libc::getuid() })
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).trim().to_string()
+}
+
+pub fn register(paths: &Paths, at: NaiveTime) -> Result<ScheduleOutcome, String> {
+    register_with(paths, at, &launchctl)
+}
+
+pub fn register_with(
+    paths: &Paths,
+    at: NaiveTime,
+    launchctl: &dyn Fn(&[&str]) -> Output,
+) -> Result<ScheduleOutcome, String> {
+    unregister_with(paths, launchctl)?; // 이미 등록된 이름은 bootstrap이 거부한다
+    let agent = agent(paths);
+    let failed = |error: io::Error| format!("자동 실행을 등록하지 못했습니다: {error}");
+    fs::create_dir_all(agent.parent().unwrap()).map_err(failed)?;
+    fs::write(&agent, agent_plist(&paths.exe(), at)).map_err(failed)?;
+    let target = agent.to_string_lossy();
+    let mut last = String::new();
+    for attempt in 0..10 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(500)); // bootout이 끝나기 전이면 잠시 실패한다
+        }
+        let done = launchctl(&["bootstrap", &domain(), &target]);
+        if done.status.success() {
+            let next_run = super::next_run(at, chrono::Local::now().naive_local());
+            return Ok(ScheduleOutcome {
+                registered: true,
+                message: "매일 자동 실행을 등록했습니다.".into(),
+                next_run: Some(next_run),
+            });
+        }
+        last = stderr(&done);
+    }
+    let _ = fs::remove_file(&agent); // 실패로 알렸는데 다음 로그인 때 등록되지 않게
+    Err(format!("자동 실행을 등록하지 못했습니다: {last}"))
+}
+
+pub fn unregister(paths: &Paths) -> Result<(), String> {
+    unregister_with(paths, &launchctl)
+}
+
+fn unregister_with(paths: &Paths, launchctl: &dyn Fn(&[&str]) -> Output) -> Result<(), String> {
+    launchctl(&["bootout", &format!("{}/{LABEL}", domain())]); // 등록돼 있지 않으면 실패하지만 괜찮다
+    match fs::remove_file(agent(paths)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(format!("자동 실행을 해제하지 못했습니다: {error}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+pub fn is_registered(_paths: &Paths) -> bool {
+    launchctl(&["print", &format!("{}/{LABEL}", domain())])
+        .status
+        .success()
+}
+
+/// 터미널 설치(setup_mac.sh)에서 넘어온 경우를 정리한다. 작업 잠금을 잡은 상태에서 부른다.
+pub fn migrate_legacy(paths: &Paths) -> Result<(), String> {
+    migrate_legacy_with(paths, &launchctl)
+}
+
+/// 예전 app/ 폴더와 ~/Applications 런처를 지우고, 예전 Python을 가리키는 LaunchAgent는 저장된 시각으로 다시 등록한다.
+/// 등록돼 있지 않았으면 등록하지 않는다. 다시 등록한 뒤에는 plist가 새 실행 파일을 가리켜 다음 실행에서 건너뛴다.
+pub fn migrate_legacy_with(
+    paths: &Paths,
+    launchctl: &dyn Fn(&[&str]) -> Output,
+) -> Result<(), String> {
+    let failed = |error: io::Error| format!("예전 설치를 정리하지 못했습니다: {error}");
+    let app = paths.state().join("app");
+    if app.exists() {
+        fs::remove_dir_all(&app).map_err(failed)?;
+    }
+    let launcher = paths.home().join("Applications/garmin-box.command");
+    if launcher.exists() {
+        fs::remove_file(&launcher).map_err(failed)?;
+    }
+    let ours = format!(
+        "<string>{}</string>",
+        escape(&paths.exe().to_string_lossy())
+    );
+    match fs::read_to_string(agent(paths)) {
+        Ok(plist) if !plist.contains(&ours) => register_with(
+            paths,
+            super::parse_time(&load_settings(paths).schedule_time),
+            launchctl,
+        )
+        .map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
+fn launchctl(args: &[&str]) -> Output {
+    Command::new("/bin/launchctl")
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| Output {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: error.to_string().into_bytes(),
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config_files::{Settings, save_settings};
+    use serde_json::Value;
+    use std::cell::RefCell;
+    use std::fs;
+    use std::process::Stdio;
+
+    fn parse(plist: &str) -> Value {
+        let mut child = Command::new("/usr/bin/plutil")
+            .args(["-convert", "json", "-o", "-", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), plist.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "plist 형식 오류");
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn output(code: i32, stderr: &str) -> Output {
+        Output {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    fn profile() -> (tempfile::TempDir, Paths) {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&root.path().join("home"), &root.path().join("state"));
+        fs::create_dir_all(paths.state()).unwrap();
+        (root, paths)
+    }
+
+    #[test]
+    fn plist_runs_installed_copy_daily_and_at_login() {
+        let (_root, paths) = profile();
+        let plist = parse(&agent_plist(
+            &paths.exe(),
+            NaiveTime::from_hms_opt(7, 5, 0).unwrap(),
+        ));
+        assert_eq!(plist["Label"], "garmin-box");
+        assert_eq!(
+            plist["ProgramArguments"],
+            serde_json::json!([paths.exe().to_str().unwrap(), "--sync", "--scheduled"])
+        );
+        assert_eq!(
+            plist["StartCalendarInterval"],
+            serde_json::json!({"Hour": 7, "Minute": 5})
+        );
+        assert_eq!(plist["RunAtLoad"], true);
+    }
+
+    #[test]
+    fn plist_escapes_ampersand_in_path() {
+        let exe = Path::new("/Users/a&b <c>/GarminBox");
+        let plist = parse(&agent_plist(
+            exe,
+            NaiveTime::from_hms_opt(9, 10, 0).unwrap(),
+        ));
+        assert_eq!(plist["ProgramArguments"][0], "/Users/a&b <c>/GarminBox");
+    }
+
+    #[test]
+    fn register_bootstraps_after_bootout() {
+        let (_root, paths) = profile();
+        let calls = RefCell::new(Vec::new());
+        let outcome = register_with(
+            &paths,
+            NaiveTime::from_hms_opt(9, 10, 0).unwrap(),
+            &|args| {
+                calls.borrow_mut().push(args.join(" "));
+                output(0, "")
+            },
+        )
+        .unwrap();
+        assert!(outcome.registered);
+        assert_eq!(outcome.message, "매일 자동 실행을 등록했습니다.");
+        assert!(outcome.next_run.is_some());
+        let uid = unsafe { libc::getuid() };
+        assert_eq!(
+            *calls.borrow(),
+            [
+                format!("bootout gui/{uid}/garmin-box"),
+                format!("bootstrap gui/{uid} {}", agent(&paths).display())
+            ]
+        );
+        assert!(
+            fs::read_to_string(agent(&paths))
+                .unwrap()
+                .contains(paths.exe().to_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn register_failure_removes_plist_and_reports() {
+        let (_root, paths) = profile();
+        let bootstraps = RefCell::new(0);
+        let error = register_with(
+            &paths,
+            NaiveTime::from_hms_opt(9, 10, 0).unwrap(),
+            &|args| {
+                if args[0] == "bootstrap" {
+                    *bootstraps.borrow_mut() += 1;
+                    return output(5, "Bootstrap failed: 5: Input/output error\n");
+                }
+                output(0, "")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "자동 실행을 등록하지 못했습니다: Bootstrap failed: 5: Input/output error"
+        );
+        assert_eq!(*bootstraps.borrow(), 10);
+        assert!(!agent(&paths).exists()); // 실패로 알렸는데 다음 로그인 때 등록되지 않게
+    }
+
+    fn legacy(paths: &Paths, registered: bool) -> PathBuf {
+        fs::create_dir_all(paths.state().join("app")).unwrap();
+        fs::write(paths.state().join("app/setup_mac.py"), "").unwrap();
+        let launcher = paths.home().join("Applications/garmin-box.command");
+        fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        fs::write(&launcher, "").unwrap();
+        if registered {
+            fs::create_dir_all(agent(paths).parent().unwrap()).unwrap();
+            fs::write(
+                agent(paths),
+                "<plist><string>/old/runtime/python/bin/python3</string></plist>",
+            )
+            .unwrap();
+        }
+        save_settings(
+            paths,
+            &Settings {
+                schedule_time: "07:30".into(),
+                config_complete: true,
+            },
+        )
+        .unwrap();
+        launcher
+    }
+
+    #[test]
+    fn legacy_mac_install_is_migrated() {
+        let (_root, paths) = profile();
+        let launcher = legacy(&paths, true);
+        let calls = RefCell::new(Vec::new());
+        let fake = |args: &[&str]| {
+            calls.borrow_mut().push(args[0].to_string());
+            output(0, "")
+        };
+        migrate_legacy_with(&paths, &fake).unwrap();
+        assert!(!paths.state().join("app").exists());
+        assert!(!launcher.exists());
+        let plist = parse(&fs::read_to_string(agent(&paths)).unwrap());
+        assert_eq!(plist["ProgramArguments"][0], paths.exe().to_str().unwrap());
+        assert_eq!(
+            plist["StartCalendarInterval"],
+            serde_json::json!({"Hour": 7, "Minute": 30})
+        );
+        assert_eq!(*calls.borrow(), ["bootout", "bootstrap"]);
+        migrate_legacy_with(&paths, &fake).unwrap(); // 이미 새 실행 파일을 가리키면 다시 등록하지 않는다
+        assert_eq!(calls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn unregistered_legacy_install_stays_unregistered() {
+        let (_root, paths) = profile();
+        let launcher = legacy(&paths, false);
+        migrate_legacy_with(&paths, &|_| panic!("launchctl을 부르지 않는다")).unwrap();
+        assert!(!paths.state().join("app").exists());
+        assert!(!launcher.exists());
+        assert!(!agent(&paths).exists());
+    }
+}

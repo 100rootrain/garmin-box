@@ -100,7 +100,10 @@ pub fn deploy_with(paths: &Paths, payload: Option<(&[u8], &str)>) -> Result<(), 
     if !is_current(&paths.runtime(), sha256) {
         extract_runtime(archive, sha256, &paths.runtime())?;
     }
-    copy_self(paths)
+    copy_self(paths)?;
+    #[cfg(target_os = "macos")]
+    crate::schedule::mac::migrate_legacy(paths)?;
+    Ok(())
 }
 
 #[cfg(test)]
