@@ -227,7 +227,7 @@ impl SetupWindow {
                 this.deploy_failed = true;
                 this.show(Tone::Failure, problem);
             }
-            None => this.start_deploy(false, window, cx),
+            None => this.start_deploy(None, window, cx),
         }
         this
     }
@@ -333,11 +333,16 @@ impl SetupWindow {
     }
 
     /// 시작할 때 프로그램 파일을 준비한다. 동기화 중이면 런타임을 덮어쓰지 않고 다음 작업이 잠금을 잡은 직후로 미룬다.
-    /// register_after면 미뤘던 준비를 등록 버튼이 하는 것이다: 준비가 끝나면 등록하고, 잠금을 못 잡으면 예약을 건드리지 않는다.
-    fn start_deploy(&mut self, register_after: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// register_at이 있으면 미뤘던 준비를 등록 버튼이 하는 것이다: 준비가 끝나면 그 시각으로 등록하고, 잠금을 못 잡으면 예약을 건드리지 않는다.
+    fn start_deploy(
+        &mut self,
+        register_at: Option<NaiveTime>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let held = match AppLock::try_acquire(&self.paths, LockName::Work) {
             Ok(Some(held)) => held,
-            Ok(None) if register_after => return self.show(Tone::Failure, BUSY),
+            Ok(None) if register_at.is_some() => return self.show(Tone::Failure, BUSY),
             Ok(None) => {
                 self.deploy_pending = true;
                 self.show(Tone::Info, "동기화가 진행 중입니다. 끝난 뒤 작업을 시작하면 프로그램 파일을 먼저 준비합니다.");
@@ -380,8 +385,10 @@ impl SetupWindow {
                 if this.closing && this.close_requested() {
                     return window.remove_window();
                 }
-                if register_after && deployed {
-                    this.on_register(window, cx);
+                if let Some(at) = register_at
+                    && deployed
+                {
+                    this.save_and_register(at);
                 }
                 cx.notify();
             })
@@ -899,10 +906,14 @@ impl SetupWindow {
     /// 칸에 적힌 시각을 저장한 뒤 등록한다. 시각을 바꿀 때도 이것을 누른다.
     fn on_register(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
+        let at = self.run_at.read(cx).time(); // 파일 준비를 기다리는 동안 칸을 바꿔도 누른 순간의 시각으로 등록한다
         if self.deploy_pending {
-            return self.start_deploy(true, window, cx); // 새 실행 파일이 아직 없다: 그 경로로 예약하면 돌지 않는다
+            return self.start_deploy(Some(at), window, cx); // 새 실행 파일이 아직 없다: 그 경로로 예약하면 돌지 않는다
         }
-        let at = self.run_at.read(cx).time();
+        self.save_and_register(at);
+    }
+
+    fn save_and_register(&mut self, at: NaiveTime) {
         let settings = Settings {
             schedule_time: at.format("%H:%M").to_string(),
             ..load_settings(&self.paths)

@@ -569,9 +569,19 @@ fn register_waits_for_deferred_deploy(cx: &mut TestAppContext) {
     );
     assert!(env.machine.calls().is_empty());
     drop(held);
-    click(cx, handle, "register");
+    // 파일 준비가 끝나기 전에 시각 칸을 바꿔도 누른 순간의 시각으로 등록한다
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("register", cx);
+        window.render_frame(cx);
+        window.click("run-at", cx);
+        window.press("left", cx);
+        window.input("0645", cx);
+    })
+    .unwrap();
     wait_idle(cx, handle);
     assert_eq!(env.machine.calls(), ["deploy", "register 07:30"]);
+    assert_eq!(load_settings(&env.paths).schedule_time, "07:30");
     assert!(
         label(cx, handle, "status").starts_with("매일 자동 실행을 등록했습니다."),
         "{}",
