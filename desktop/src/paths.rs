@@ -1,0 +1,183 @@
+use std::path::{Path, PathBuf};
+
+/// 고정 경로. 자식 Python(`Path.home()`, `run_batch.state_directory()`)과 같은 위치를 본다.
+#[derive(Clone, Debug)]
+pub struct Paths {
+    home: PathBuf,
+    state: PathBuf,
+}
+
+impl Paths {
+    pub fn from_env() -> Result<Paths, String> {
+        let var = |name: &str| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .ok_or(format!("{name} 환경 변수가 없습니다."))
+        };
+        #[cfg(windows)]
+        return Ok(Paths::under(
+            &var("USERPROFILE")?,
+            &var("LOCALAPPDATA")?.join("garmin-box"),
+        ));
+        #[cfg(not(windows))]
+        {
+            let home = var("HOME")?;
+            Ok(Paths::under(
+                &home,
+                &home.join("Library/Application Support/garmin-box"),
+            ))
+        }
+    }
+
+    pub fn under(home: &Path, state: &Path) -> Paths {
+        Paths {
+            home: home.into(),
+            state: state.into(),
+        }
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub fn state(&self) -> PathBuf {
+        self.state.clone()
+    }
+
+    pub fn exe(&self) -> PathBuf {
+        self.state.join(if cfg!(windows) {
+            "GarminBox.exe"
+        } else {
+            "GarminBox"
+        })
+    }
+
+    pub fn runtime(&self) -> PathBuf {
+        self.state.join("runtime")
+    }
+
+    pub fn python(&self) -> PathBuf {
+        self.runtime().join(if cfg!(windows) {
+            "python/python.exe"
+        } else {
+            "python/bin/python3"
+        })
+    }
+
+    pub fn run_batch(&self) -> PathBuf {
+        self.runtime().join("app/run_batch.py")
+    }
+
+    pub fn garmin_example(&self) -> PathBuf {
+        let site = if cfg!(windows) {
+            "python/Lib/site-packages"
+        } else {
+            "python/lib/python3.13/site-packages"
+        };
+        self.runtime()
+            .join(site)
+            .join("garmindb/GarminConnectConfig.json.example")
+    }
+
+    pub fn settings(&self) -> PathBuf {
+        self.state.join("settings.json")
+    }
+
+    pub fn status(&self) -> PathBuf {
+        self.state.join("status.json")
+    }
+
+    pub fn garmindb_dir(&self) -> PathBuf {
+        self.home.join(".GarminDb")
+    }
+
+    pub fn garmin_config(&self) -> PathBuf {
+        self.garmindb_dir().join("GarminConnectConfig.json")
+    }
+
+    /// GarminDB 운영 토큰
+    pub fn token(&self) -> PathBuf {
+        self.garmindb_dir().join("garmin_tokens.json")
+    }
+
+    /// 연결 확인용 토큰 (run_batch.py와 같은 이름). 설정을 저장할 때만 운영 토큰이 된다
+    pub fn check_token(&self) -> PathBuf {
+        self.garmindb_dir().join("garmin_tokens.check.json")
+    }
+
+    pub fn env_file(&self) -> PathBuf {
+        self.home.join(".garmin-box.env")
+    }
+}
+
+/// 정보 입력 전에 통과해야 한다. 문제가 없으면 None.
+pub fn preflight(paths: &Paths) -> Option<String> {
+    let state = paths.state();
+    let probe = state.join(".write-check");
+    let written = std::fs::create_dir_all(&state)
+        .and_then(|()| std::fs::write(&probe, ""))
+        .and_then(|()| std::fs::remove_file(&probe));
+    let hint = if cfg!(windows) {
+        "Windows 정책이나 권한을 확인하세요."
+    } else {
+        "권한을 확인하세요."
+    };
+    written.err().map(|error| {
+        format!(
+            "설치 폴더에 쓸 수 없습니다. {hint}\n경로: {}\n{error}",
+            state.display()
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_follow_os_layout() {
+        let paths = Paths::under(Path::new("/h"), Path::new("/s"));
+        assert_eq!(paths.runtime(), Path::new("/s/runtime"));
+        assert_eq!(paths.run_batch(), Path::new("/s/runtime/app/run_batch.py"));
+        assert_eq!(paths.settings(), Path::new("/s/settings.json"));
+        assert_eq!(paths.status(), Path::new("/s/status.json"));
+        assert_eq!(paths.env_file(), Path::new("/h/.garmin-box.env"));
+        assert_eq!(
+            paths.garmin_config(),
+            Path::new("/h/.GarminDb/GarminConnectConfig.json")
+        );
+        assert_eq!(paths.token(), Path::new("/h/.GarminDb/garmin_tokens.json"));
+        assert_eq!(
+            paths.check_token(),
+            Path::new("/h/.GarminDb/garmin_tokens.check.json")
+        );
+        if cfg!(windows) {
+            assert_eq!(paths.exe(), Path::new("/s/GarminBox.exe"));
+            assert_eq!(paths.python(), Path::new("/s/runtime/python/python.exe"));
+            assert!(
+                paths.garmin_example().ends_with(
+                    "python/Lib/site-packages/garmindb/GarminConnectConfig.json.example"
+                )
+            );
+        } else {
+            assert_eq!(paths.exe(), Path::new("/s/GarminBox"));
+            assert_eq!(paths.python(), Path::new("/s/runtime/python/bin/python3"));
+            assert!(paths.garmin_example().ends_with(
+                "python/lib/python3.13/site-packages/garmindb/GarminConnectConfig.json.example"
+            ));
+        }
+    }
+
+    #[test]
+    fn preflight_reports_unwritable_state() {
+        let root = tempfile::tempdir().unwrap();
+        let blocked = root.path().join("state");
+        std::fs::write(&blocked, "").unwrap(); // 폴더 자리에 파일
+        let message = preflight(&Paths::under(root.path(), &blocked)).expect("문제를 알려야 한다");
+        assert!(
+            message.starts_with("설치 폴더에 쓸 수 없습니다."),
+            "{message}"
+        );
+        assert!(preflight(&Paths::under(root.path(), &root.path().join("ok"))).is_none());
+    }
+}

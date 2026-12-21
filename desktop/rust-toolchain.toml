@@ -1,0 +1,4 @@
+# suite-desktop-rust와 같은 툴체인. 올릴 때는 이 줄을 바꾸고 전체 테스트를 한 번 돌린다.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]

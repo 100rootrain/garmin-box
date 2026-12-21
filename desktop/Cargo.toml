@@ -1,0 +1,16 @@
+[package]
+name = "garmin-box"
+version = "0.2.0"
+edition = "2024"
+
+[lib]
+name = "garmin_box"
+path = "src/lib.rs"
+
+# Windows 예약 작업이 지금 C# 앱의 이름(GarminBox.exe)을 가리키므로 실행 파일 이름을 그대로 둔다
+[[bin]]
+name = "GarminBox"
+path = "src/main.rs"
+
+[dev-dependencies]
+tempfile = "3.27.0"
