@@ -31,6 +31,8 @@ fn serial() -> MutexGuard<'static, ()> {
 struct FakeMachine {
     calls: Mutex<Vec<String>>,
     deploy_error: Option<String>,
+    /// 예전 설치 전환이 파일 준비 중에 예약을 다시 등록하는 경우
+    deploy_registers: bool,
     registered: Mutex<bool>,
 }
 
@@ -43,6 +45,9 @@ impl FakeMachine {
 impl Machine for FakeMachine {
     fn deploy(&self, _: &Paths) -> Result<(), String> {
         self.calls.lock().unwrap().push("deploy".into());
+        if self.deploy_registers {
+            *self.registered.lock().unwrap() = true;
+        }
         self.deploy_error.clone().map_or(Ok(()), Err)
     }
 
@@ -510,6 +515,40 @@ fn deploy_is_deferred_while_work_lock_is_held(cx: &mut TestAppContext) {
     click(cx, handle, "check");
     wait_idle(cx, handle);
     assert_eq!(env.machine.calls(), ["deploy"]); // 한 번만
+}
+
+/// 파일 준비가 예약을 되살리면 그 창에서도 등록됨으로 보인다(창을 열 때 준비하든, 잠금 때문에 미뤘든)
+#[gpui_kit::test]
+fn registration_is_reread_after_deploy(cx: &mut TestAppContext) {
+    let _serial = serial();
+    for deferred in [false, true] {
+        let env = env_with(
+            json!({}),
+            FakeMachine {
+                deploy_registers: true,
+                ..Default::default()
+            },
+        );
+        saved(&env);
+        let held = deferred.then(|| {
+            AppLock::try_acquire(&env.paths, LockName::Work)
+                .unwrap()
+                .unwrap()
+        });
+        let handle = open(cx, &env);
+        if deferred {
+            drop(held);
+            click(cx, handle, "check");
+        }
+        wait_idle(cx, handle);
+        assert_eq!(env.machine.calls(), ["deploy"], "deferred={deferred}");
+        assert_eq!(
+            label(cx, handle, "schedule-line"),
+            "자동 실행: 매일 07:30",
+            "deferred={deferred}"
+        );
+        assert!(enabled(cx, handle, "unregister"), "deferred={deferred}");
+    }
 }
 
 fn registered_machine() -> FakeMachine {

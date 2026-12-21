@@ -360,6 +360,7 @@ impl SetupWindow {
             this.update_in(cx, |this, window, cx| {
                 drop(held);
                 this.busy = false;
+                this.registered = this.machine.is_registered(&this.paths); // 예전 설치 전환이 예약을 다시 등록했을 수 있다
                 match result {
                     Ok(()) => this.append("프로그램 파일 준비 완료"),
                     Err(error) => {
@@ -627,7 +628,10 @@ impl SetupWindow {
 
     fn on_message(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
         match message {
-            Message::Deployed => self.deploy_pending = false,
+            Message::Deployed => {
+                self.deploy_pending = false;
+                self.registered = self.machine.is_registered(&self.paths); // 예전 설치 전환이 예약을 다시 등록했을 수 있다
+            }
             Message::Prepared => {
                 if let Some(running) = &mut self.running {
                     running.prepared = true;
