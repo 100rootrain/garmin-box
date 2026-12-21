@@ -153,12 +153,17 @@ pub fn already_ran(at: NaiveTime, now: NaiveDateTime, status: Option<&Value>) ->
 /// 잠자기에서 깨어나거나 로그인한 직후에는 Wi-Fi가 아직 없다. 최대 max 기다리고, 그래도 없으면 실행해 실패를 기록한다.
 /// 끝내라는 신호(STOP)를 받으면 바로 멈춘다.
 pub fn wait_for_network(mut reachable: impl FnMut() -> bool, max: Duration, pause: Duration) {
+    let stopped = || STOP.load(std::sync::atomic::Ordering::SeqCst);
     let until = Instant::now() + max;
-    while Instant::now() < until && !STOP.load(std::sync::atomic::Ordering::SeqCst) {
+    while Instant::now() < until && !stopped() {
         if reachable() {
             return;
         }
-        std::thread::sleep(pause);
+        // sleep은 신호를 받아도 끝까지 자므로 잘게 나눠 자며 확인한다
+        let resume = Instant::now() + pause;
+        while Instant::now() < resume && !stopped() {
+            std::thread::sleep(pause.min(Duration::from_millis(100)));
+        }
     }
 }
 
@@ -429,8 +434,15 @@ mod tests {
             &p.launch,
             true,
             &mut || {
-                STOP.store(true, SeqCst);
-                wait_for_network(|| false, Duration::from_secs(5), Duration::from_millis(10));
+                // 연결 확인이 실패하는 순간 신호가 오면 다음 간격(실제로는 5초)을 채우지 않는다
+                wait_for_network(
+                    || {
+                        STOP.store(true, SeqCst);
+                        false
+                    },
+                    Duration::from_secs(30),
+                    Duration::from_secs(5),
+                );
             },
             &mut |_| panic!("예약 실행은 알리지 않는다"),
         );
