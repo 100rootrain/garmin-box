@@ -14,7 +14,10 @@ path = "src/main.rs"
 
 [dependencies]
 # 런타임 묶음(tar.gz) 풀기와 무결성 확인. flate2·sha2는 gpui-kit 의존 트리에 이미 있는 버전이다
+chrono = "0.4.45"
 flate2 = "1.1.11"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.10.9"
 tar = "0.4"
 
