@@ -3,8 +3,5 @@ __pycache__/
 *.log
 .env
 build/out/
-src/GarminBox/payload/
 desktop/target/
 .superpowers/
-bin/
-obj/

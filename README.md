@@ -2,13 +2,13 @@
 
 [![README: English](https://img.shields.io/badge/README-English-blue)](README.en.md)
 
-Garmin Connect의 운동 기록을 Supabase에 저장하고, 연간·누적 통계를 GitHub 프로필 gist에 표시합니다. Windows에서는 `GarminBox.exe` 하나로 설치, 연결 확인, 첫 동기화, 매일 자동 실행 등록까지 끝냅니다. Mac에서는 터미널에서 같은 과정을 진행합니다([Mac에서 쓰기](#mac에서-쓰기)).
+Garmin Connect의 운동 기록을 Supabase에 저장하고, 연간·누적 통계를 GitHub 프로필 gist에 표시합니다. Windows에서는 `GarminBox.exe` 하나로 설치, 연결 확인, 첫 동기화, 매일 자동 실행 등록까지 끝냅니다. Mac에서는 같은 화면의 `garmin-box` 앱을 씁니다([Mac에서 쓰기](#mac에서-쓰기)).
 
 > Garmin 다운로드는 일반 가정·사무실 인터넷에서 실행하세요. OCI 같은 클라우드 IP에서는 Garmin이 429로 차단할 수 있습니다.
 
 ## 준비물
 
-- Windows 10/11 64비트 PC 또는 macOS 11 이상 Mac, 인터넷 연결. Python·Git은 설치하지 않아도 됩니다.
+- Windows 10/11 64비트 PC 또는 Apple Silicon(M1 이상) Mac, 인터넷 연결. Python·Git은 설치하지 않아도 됩니다.
 - Garmin Connect 이메일과 비밀번호. 2단계 인증을 쓰면 연결 확인 때 인증 코드를 입력합니다.
 - Supabase 데이터베이스 연결 문자열. Supabase의 **Connect** 화면에서 **Session pooler**(포트 5432)를 고르세요. Direct connection은 IPv6 전용이라 접속되지 않을 수 있습니다. URI(`postgresql://...`)와 `host=... password=...` 형식 모두 쓸 수 있습니다. URI 형식에서는 비밀번호의 `@`, `/`, `%`를 `%40`, `%2F`, `%25`로 바꿔야 하고, `host=...` 형식에서는 그대로 씁니다. [연결 문자열 찾기](https://supabase.com/docs/guides/database/connecting-to-postgres)
 - gist 권한만 있는 GitHub 토큰([만들기](https://github.com/settings/tokens/new?scopes=gist&description=garmin-box))과 통계를 표시할 gist([새 gist 만들기](https://gist.github.com/)). gist는 URL 또는 ID로 입력합니다.
@@ -42,25 +42,21 @@ Garmin Connect의 운동 기록을 Supabase에 저장하고, 연간·누적 통�
 - 저장한 설정과 최근 동기화 결과가 표시됩니다. 저장된 비밀번호·토큰은 보이지 않으며, 칸을 비워 두면 기존 값을 그대로 씁니다.
 - 설정을 바꾸려면 값을 고친 뒤 **연결 확인 → 설정 시작**을 누릅니다.
 - **지금 동기화**로 바로 동기화할 수 있습니다.
+- 실행 시각만 바꾸려면 **매일 실행 시각**을 고친 뒤 **자동 실행 등록**을 누릅니다. **자동 실행 해제**는 예약을 지웁니다. 화면 아래에 지금 등록된 시각이 표시됩니다.
 - 최근 결과가 `Garmin 재인증 필요`이면 비밀번호 칸을 비운 채 **연결 확인**을 눌러 다시 로그인합니다. 인증 코드를 요구하면 입력합니다.
 - 한 Windows 사용자에서는 한 Garmin 계정만 쓸 수 있습니다. 운동 기록 DB가 있는 PC에서는 다른 Garmin 이메일로 바꿀 수 없습니다.
 - Garmin에서 삭제한 활동은 Supabase와 gist 통계에 남을 수 있습니다. 이 경우 동기화 결과에 경고가 표시됩니다.
 
 ## Mac에서 쓰기
 
+화면과 버튼은 Windows와 같습니다. Apple Silicon(M1 이상) Mac만 지원합니다.
+
 ### 설치
 
-터미널을 열고 다음을 실행합니다.
-
-```bash
-curl -fsSL https://github.com/100rootrain/garmin-box/archive/refs/heads/master.tar.gz | tar xz
-./garmin-box-master/setup_mac.sh
-```
-
-1. Python 실행 환경을 `~/Library/Application Support/garmin-box`에 설치합니다. 관리자 권한은 필요 없고, 끝나면 내려받은 `garmin-box-master` 폴더는 지워도 됩니다.
-2. Garmin 이메일·비밀번호, Supabase 연결 문자열, GitHub 토큰, Gist URL 또는 ID, 매일 실행 시각을 입력합니다. 비밀번호·연결 문자열·토큰은 입력해도 화면에 나타나지 않습니다.
-3. 연결을 확인하고, 실패한 항목이 있으면 다시 묻습니다. 이 단계에서는 설정을 저장하거나 테이블·gist를 바꾸지 않습니다.
-4. 갱신할 gist 파일을 고르고 시작하면 설정 저장 → 첫 동기화 → 매일 자동 실행 등록 순서로 진행합니다.
+1. [릴리스](https://github.com/100rootrain/garmin-box/releases/latest)에서 `garmin-box_<버전>_aarch64.dmg`를 내려받아 열고, `garmin-box`를 **응용 프로그램** 폴더로 끌어 옮깁니다.
+2. 응용 프로그램 폴더에서 `garmin-box`를 엽니다. 애플 개발자 서명이 없어 처음에는 열 수 없다는 안내가 뜹니다. **시스템 설정 → 개인정보 보호 및 보안**에서 **그래도 열기**를 누르고 다시 엽니다. 터미널을 쓴다면 dmg를 열기 전에 `xattr -d com.apple.quarantine ~/Downloads/garmin-box_<버전>_aarch64.dmg`를 실행해 이 과정을 건너뛸 수 있습니다.
+3. 앱이 `~/Library/Application Support/garmin-box`에 자신과 Python 실행 환경을 설치합니다. 관리자 권한은 필요 없습니다.
+4. 나머지는 Windows와 같습니다: 값을 입력하고 **연결 확인**, gist 파일 고르기, **설정 시작** 순서로 진행합니다([1. 설치하기](#1-설치하기)의 3~6).
 
 입력한 비밀번호와 토큰은 `~/.GarminDb/GarminConnectConfig.json`과 `~/.garmin-box.env`에 평문으로 저장됩니다. 본인 계정만 읽을 수 있게 권한을 제한하지만 암호화하지는 않습니다.
 
@@ -72,14 +68,15 @@ curl -fsSL https://github.com/100rootrain/garmin-box/archive/refs/heads/master.t
 
 ### 다시 열기
 
-Finder에서 `~/Applications/garmin-box.command`를 더블클릭하면 최근 동기화 결과와 메뉴가 나옵니다.
+응용 프로그램 폴더나 Spotlight에서 `garmin-box`를 엽니다. 쓰는 법은 [3. 다시 열기](#3-다시-열기)와 같습니다.
 
-- **1) 지금 동기화**
-- **2) 설정 변경·재인증:** 비밀번호·연결 문자열·토큰을 비우면 저장된 값을 그대로 씁니다. `재인증 필요`가 표시되면 비밀번호를 비운 채 진행하고, 인증 코드를 요구하면 입력합니다.
-- **3) 자동 실행 등록·시각 변경**
-- **4) 자동 실행 해제**
+### 터미널 설치에서 넘어오기
 
-새 버전으로 바꾸려면 설치 명령을 다시 실행합니다. 설정은 유지됩니다. 완전히 지우려면 **4) 자동 실행 해제** 뒤에 `~/Library/Application Support/garmin-box`와 `~/Applications/garmin-box.command`를 지웁니다. 저장한 비밀번호와 토큰까지 지우려면 `~/.GarminDb`와 `~/.garmin-box.env`도 지웁니다.
+예전에 터미널 명령으로 설치했다면 새 앱을 설치하고 한 번 열면 됩니다. 저장한 설정과 운동 기록은 그대로 씁니다. 앱이 `~/Applications/garmin-box.command`와 예전 수집 코드를 지우고, 자동 실행이 등록돼 있었으면 같은 시각으로 새 앱을 실행하게 다시 등록합니다.
+
+### 업데이트와 삭제
+
+새 버전은 새 dmg의 `garmin-box`로 응용 프로그램 폴더의 앱을 바꾼 뒤 한 번 열면 됩니다. 설정은 유지됩니다. 완전히 지우려면 앱에서 **자동 실행 해제**를 누른 뒤 응용 프로그램 폴더의 `garmin-box`와 `~/Library/Application Support/garmin-box`를 지웁니다. 저장한 비밀번호와 토큰까지 지우려면 `~/.GarminDb`와 `~/.garmin-box.env`도 지웁니다.
 
 ## 고급 설정
 
@@ -95,7 +92,7 @@ Mac에서는 `./run_garmin_batch.sh`가 설치된 프로그램으로 바로 동�
 
 ### 예전 수동 예약 작업 해제
 
-예전 안내대로 `run_garmin_batch_hidden.vbs`나 `run_garmin_batch.ps1`을 작업 스케줄러에 직접 등록했다면, 설정 시작 때 프로그램이 그 작업을 찾아 알려 주고 새 예약을 켜지 않습니다. 작업 스케줄러에서 알려 준 작업을 **사용 안 함**으로 바꾼 뒤 프로그램의 **예약 다시 등록**을 누르세요. 예전 작업은 자동으로 지우지 않습니다.
+예전 안내대로 `run_garmin_batch_hidden.vbs`나 `run_garmin_batch.ps1`을 작업 스케줄러에 직접 등록했다면, 설정 시작 때 프로그램이 그 작업을 찾아 알려 주고 새 예약을 켜지 않습니다. 작업 스케줄러에서 알려 준 작업을 **사용 안 함**으로 바꾼 뒤 프로그램의 **자동 실행 등록**을 누르세요. 예전 작업은 자동으로 지우지 않습니다.
 
 ### Linux / OCI
 
@@ -113,17 +110,17 @@ set +a
 
 ### 개발
 
-Windows에서는 배포와 같은 Python 런타임으로 테스트합니다. C# 테스트에는 .NET 10 SDK가 필요합니다.
+설정 앱(Rust)은 `desktop/`에 있습니다. Windows나 Apple Silicon Mac에서 PowerShell 7.3 이상(`pwsh`)과 [Rust](https://rustup.rs/)가 필요합니다. Rust 버전은 `desktop/rust-toolchain.toml`이 정합니다. Mac 포장에는 `cargo install cargo-packager --locked`도 필요합니다.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File build\build-runtime.ps1   # build\out\runtime 생성
-$PY = (Resolve-Path build\out\runtime\python\python.exe)
-& $PY -I -X utf8 -m unittest discover -s tests -t . -v
-dotnet test GarminBox.slnx
-powershell -ExecutionPolicy Bypass -File build\release.ps1         # 번들 검증 후 build\out\publish\GarminBox.exe
+```bash
+pwsh build/build-runtime.ps1   # 배포용 Python 런타임과 앱에 넣을 묶음(build/out) 생성
+cd desktop && cargo test       # 테스트용 Python: GARMIN_BOX_TEST_PYTHON (기본 python3)
+pwsh build/release.ps1         # 묶음 검증·전체 테스트 뒤 build/out/publish에 GarminBox.exe 또는 dmg
 ```
 
-Mac에서는 다음으로 Python 테스트를 실행합니다. C# 테스트는 Windows에서만 실행됩니다.
+Windows에서 `cargo test`를 실행할 때는 `$env:GARMIN_BOX_TEST_PYTHON = (Resolve-Path build\out\runtime\python\python.exe)`로 배포용 Python을 지정하세요.
+
+Python 테스트는 다음으로 실행합니다.
 
 ```bash
 python3.13 -m venv .venv

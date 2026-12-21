@@ -7,7 +7,7 @@ edition = "2024"
 name = "garmin_box"
 path = "src/lib.rs"
 
-# Windows 예약 작업이 지금 C# 앱의 이름(GarminBox.exe)을 가리키므로 실행 파일 이름을 그대로 둔다
+# 이전 C# 앱이 등록한 Windows 예약 작업이 GarminBox.exe를 가리키므로 실행 파일 이름을 그대로 둔다
 [[bin]]
 name = "GarminBox"
 path = "src/main.rs"

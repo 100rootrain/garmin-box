@@ -1,4 +1,4 @@
-//! run_batch.py 실행. 지금 C# PythonRunner·setup_mac.run과 같은 규칙이다.
+//! run_batch.py 실행. 이전 C# PythonRunner·setup_mac.run과 같은 규칙이다.
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};

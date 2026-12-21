@@ -1,4 +1,4 @@
-//! settings.json·.env·Garmin 설정·status.json 읽기와 쓰기. 규칙은 지금 C# ConfigFiles.cs·setup_mac.py와 같다.
+//! settings.json·.env·Garmin 설정·status.json 읽기와 쓰기. 규칙은 이전 C# ConfigFiles.cs·setup_mac.py와 같다(같은 파일을 이어 쓴다).
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
