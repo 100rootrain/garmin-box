@@ -121,6 +121,16 @@ pub fn is_ours(xml: &str, exe: &str) -> bool {
         .any(|(command, _)| expand_env(command).to_lowercase() == exe.to_lowercase())
 }
 
+/// 이 실행 파일의 켜진 작업이면 실제 실행 시각(첫 StartBoundary의 시:분). 등록이 거절돼도 작업은 이 시각에 돈다
+pub fn registered_time(xml: &str, exe: &str, enabled: bool) -> Option<NaiveTime> {
+    if !enabled || !is_ours(xml, exe) {
+        return None;
+    }
+    let document = Document::parse(xml).ok()?;
+    let (_, time) = first_text(&document, "StartBoundary")?.split_once('T')?;
+    NaiveTime::parse_from_str(time.get(..5)?, "%H:%M").ok()
+}
+
 /// 예전 README는 작업 이름을 정하지 않았으므로 실행 동작·인수의 런처 파일명으로 찾는다.
 pub fn is_legacy_batch(xml: &str) -> bool {
     execs(xml).iter().any(|(_, all)| {
@@ -155,7 +165,7 @@ fn expand_env(text: &str) -> String {
 }
 
 #[cfg(windows)]
-pub use registration::{is_registered, register, unregister};
+pub use registration::{register, registered_at, unregister};
 
 #[cfg(windows)]
 mod registration {
@@ -171,7 +181,7 @@ mod registration {
     use ::windows::core::{BSTR, Error};
     use chrono::{Local, NaiveTime};
 
-    use super::{TASK_NAME, build_xml, is_legacy_batch, is_ours, problems};
+    use super::{TASK_NAME, build_xml, is_legacy_batch, is_ours, problems, registered_time};
     use crate::paths::Paths;
     use crate::schedule::{ScheduleOutcome, next_run};
 
@@ -316,13 +326,14 @@ mod registration {
         Ok(())
     }
 
-    pub fn is_registered(paths: &Paths) -> bool {
+    /// 작업 스케줄러에서 '사용 안 함'으로 바꾼 작업은 돌지 않으므로 등록되지 않은 것으로 본다
+    pub fn registered_at(paths: &Paths) -> Option<NaiveTime> {
         let task = root()
             .and_then(|root| find_task(&root, TASK_NAME))
             .ok()
-            .flatten();
-        task.and_then(|task| xml(&task).ok())
-            .is_some_and(|text| is_ours(&text, &paths.exe().to_string_lossy()))
+            .flatten()?;
+        let enabled = unsafe { task.Enabled() }.is_ok_and(|on| on.as_bool());
+        registered_time(&xml(&task).ok()?, &paths.exe().to_string_lossy(), enabled)
     }
 }
 
@@ -363,6 +374,22 @@ mod tests {
             NaiveDate::from_ymd_opt(2026, 10, 29).unwrap(),
         );
         assert_eq!(problems(&xml, odd, at()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn registered_time_is_the_enabled_tasks_trigger() {
+        assert_eq!(registered_time(&built(), EXE, true), Some(at()));
+        assert_eq!(registered_time(&built(), EXE, false), None); // 작업 스케줄러에서 '사용 안 함'
+        assert_eq!(
+            registered_time(&built(), r"C:\other\GarminBox.exe", true),
+            None
+        );
+        // '표준 시간대 간 동기화'를 켜면 시각 뒤에 오프셋이 붙는다
+        let synced = built().replace("T09:10:00<", "T06:45:00+09:00<");
+        assert_eq!(
+            registered_time(&synced, EXE, true),
+            NaiveTime::from_hms_opt(6, 45, 0)
+        );
     }
 
     #[test]

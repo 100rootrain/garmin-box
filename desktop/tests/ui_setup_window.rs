@@ -33,7 +33,10 @@ struct FakeMachine {
     deploy_error: Option<String>,
     /// 예전 설치 전환이 파일 준비 중에 예약을 다시 등록하는 경우
     deploy_registers: bool,
-    registered: Mutex<bool>,
+    /// 켜져 있는 예약의 실제 시각
+    registered: Mutex<Option<NaiveTime>>,
+    /// 등록 거절 문구(예전 수동 작업이 켜져 있음 등). 거절하면 예약은 그대로다
+    refuse: Option<String>,
 }
 
 impl FakeMachine {
@@ -46,7 +49,7 @@ impl Machine for FakeMachine {
     fn deploy(&self, _: &Paths) -> Result<(), String> {
         self.calls.lock().unwrap().push("deploy".into());
         if self.deploy_registers {
-            *self.registered.lock().unwrap() = true;
+            *self.registered.lock().unwrap() = Some(saved_at()); // 저장된 시각으로 다시 등록한다
         }
         self.deploy_error.clone().map_or(Ok(()), Err)
     }
@@ -56,7 +59,14 @@ impl Machine for FakeMachine {
             .lock()
             .unwrap()
             .push(format!("register {}", at.format("%H:%M")));
-        *self.registered.lock().unwrap() = true;
+        if let Some(message) = &self.refuse {
+            return Ok(ScheduleOutcome {
+                registered: false,
+                message: message.clone(),
+                next_run: None,
+            });
+        }
+        *self.registered.lock().unwrap() = Some(at);
         let next_run = NaiveDateTime::parse_from_str("2026-12-22 09:10", "%Y-%m-%d %H:%M").unwrap();
         Ok(ScheduleOutcome {
             registered: true,
@@ -67,11 +77,11 @@ impl Machine for FakeMachine {
 
     fn unregister(&self, _: &Paths) -> Result<(), String> {
         self.calls.lock().unwrap().push("unregister".into());
-        *self.registered.lock().unwrap() = false;
+        *self.registered.lock().unwrap() = None;
         Ok(())
     }
 
-    fn is_registered(&self, _: &Paths) -> bool {
+    fn registered_at(&self, _: &Paths) -> Option<NaiveTime> {
         *self.registered.lock().unwrap()
     }
 }
@@ -164,6 +174,11 @@ fn saved(env: &Env) {
         },
     )
     .unwrap();
+}
+
+/// saved()가 저장하는 예약 시각
+fn saved_at() -> NaiveTime {
+    NaiveTime::from_hms_opt(7, 30, 0).unwrap()
 }
 
 fn plan(env: &Env, plan: Value) {
@@ -494,7 +509,7 @@ fn deploy_failure_disables_everything(cx: &mut TestAppContext) {
         },
     );
     saved(&env);
-    *env.machine.registered.lock().unwrap() = true;
+    *env.machine.registered.lock().unwrap() = Some(saved_at());
     let handle = open(cx, &env);
     assert_eq!(
         label(cx, handle, "status"),
@@ -610,7 +625,7 @@ fn register_waits_for_deferred_deploy(cx: &mut TestAppContext) {
 
 fn registered_machine() -> FakeMachine {
     FakeMachine {
-        registered: Mutex::new(true),
+        registered: Mutex::new(Some(saved_at())),
         ..Default::default()
     }
 }
@@ -729,6 +744,34 @@ fn register_button_saves_time_then_registers(cx: &mut TestAppContext) {
         "매일 자동 실행을 등록했습니다. 다음 실행 2026-12-22 09:10 (로그인되어 있을 때만)"
     );
     assert_eq!(label(cx, handle, "schedule-line"), "자동 실행: 매일 06:45");
+    assert!(enabled(cx, handle, "unregister"));
+}
+
+/// 시각 변경 등록이 거절되면 작업은 예전 시각에 돈다: 상태 줄은 저장한 희망 시각이 아니라 실제 예약 시각을 보여 준다
+#[gpui_kit::test]
+fn refused_time_change_keeps_showing_actual_schedule(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let env = env_with(
+        json!({}),
+        FakeMachine {
+            refuse: Some("예전 수동 예약 작업이 켜져 있어 새 예약을 켜지 않았습니다.".into()),
+            ..registered_machine()
+        },
+    );
+    saved(&env);
+    let handle = open(cx, &env);
+    assert_eq!(label(cx, handle, "schedule-line"), "자동 실행: 매일 07:30");
+    ui(cx, handle, |window, cx| {
+        window.click("run-at", cx);
+        window.press("left", cx);
+        window.input("0645", cx);
+    });
+    click(cx, handle, "register");
+    assert_eq!(
+        label(cx, handle, "status"),
+        "예전 수동 예약 작업이 켜져 있어 새 예약을 켜지 않았습니다."
+    );
+    assert_eq!(label(cx, handle, "schedule-line"), "자동 실행: 매일 07:30");
     assert!(enabled(cx, handle, "unregister"));
 }
 

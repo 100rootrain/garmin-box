@@ -126,7 +126,8 @@ pub struct SetupWindow {
     status: Option<(Tone, String)>,
     settings: Settings,
     recent: Vec<String>,
-    registered: bool,
+    /// 켜져 있는 예약이 실제로 도는 시각. 칸의 시각은 저장한 희망 시각이다
+    registered: Option<NaiveTime>,
     progress: Vec<String>,
     progress_scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
@@ -180,7 +181,7 @@ impl SetupWindow {
                 }
             },
         ));
-        let registered = machine.is_registered(&paths);
+        let registered = machine.registered_at(&paths);
         let mut this = SetupWindow {
             paths,
             machine,
@@ -367,7 +368,7 @@ impl SetupWindow {
             this.update_in(cx, |this, window, cx| {
                 drop(held);
                 this.busy = false;
-                this.registered = this.machine.is_registered(&this.paths); // 예전 설치 전환이 예약을 다시 등록했을 수 있다
+                this.registered = this.machine.registered_at(&this.paths); // 예전 설치 전환이 예약을 다시 등록했을 수 있다
                 let deployed = result.is_ok();
                 match result {
                     Ok(()) => {
@@ -646,7 +647,7 @@ impl SetupWindow {
         match message {
             Message::Deployed => {
                 self.deploy_pending = false;
-                self.registered = self.machine.is_registered(&self.paths); // 예전 설치 전환이 예약을 다시 등록했을 수 있다
+                self.registered = self.machine.registered_at(&self.paths); // 예전 설치 전환이 예약을 다시 등록했을 수 있다
             }
             Message::Prepared => {
                 if let Some(running) = &mut self.running {
@@ -940,7 +941,7 @@ impl SetupWindow {
             Ok(()) => self.show(Tone::Success, "자동 실행을 해제했습니다."),
             Err(why) => self.show(Tone::Failure, why),
         }
-        self.registered = self.machine.is_registered(&self.paths);
+        self.registered = self.machine.registered_at(&self.paths);
     }
 
     /// 등록하고 다음 실행 시각을 글로 돌려준다. 실패하면 까닭.
@@ -953,7 +954,7 @@ impl SetupWindow {
             Ok(outcome) => Err(outcome.message),
             Err(error) => Err(error),
         };
-        self.registered = self.machine.is_registered(&self.paths);
+        self.registered = self.machine.registered_at(&self.paths);
         self.show_recent();
         result
     }
@@ -1061,7 +1062,7 @@ impl Render for SetupWindow {
             deploy_failed: self.deploy_failed,
             checked: self.check.is_some(),
             config_complete: self.settings.config_complete,
-            registered: self.registered,
+            registered: self.registered.is_some(),
         });
         let link = |id: &'static str, label: &'static str, url: &'static str| {
             Link::new(id).href(url).child(label)
@@ -1162,8 +1163,8 @@ impl Render for SetupWindow {
             };
             (message, color)
         });
-        let schedule = if self.registered {
-            format!("자동 실행: 매일 {}", self.settings.schedule_time)
+        let schedule = if let Some(at) = self.registered {
+            format!("자동 실행: 매일 {}", at.format("%H:%M"))
         } else {
             "자동 실행: 등록되어 있지 않음".to_string()
         };

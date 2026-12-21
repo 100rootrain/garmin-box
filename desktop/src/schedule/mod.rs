@@ -28,8 +28,9 @@ pub fn unregister(paths: &Paths) -> Result<(), String> {
     os::unregister(paths)
 }
 
-pub fn is_registered(paths: &Paths) -> bool {
-    os::is_registered(paths)
+/// 켜져 있는 이 앱의 예약이 실제로 도는 시각. 없거나 꺼져 있으면 None
+pub fn registered_at(paths: &Paths) -> Option<NaiveTime> {
+    os::registered_at(paths)
 }
 
 /// 오늘 시각이 지났으면 내일
