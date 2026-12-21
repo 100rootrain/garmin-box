@@ -125,12 +125,28 @@ pub fn migrate_legacy(paths: &Paths) -> Result<(), String> {
     migrate_legacy_with(paths, &launchctl)
 }
 
-/// 예전 app/ 폴더와 ~/Applications 런처를 지우고, 예전 Python을 가리키는 LaunchAgent는 저장된 시각으로 다시 등록한다.
-/// 등록돼 있지 않았으면 등록하지 않는다. 다시 등록한 뒤에는 plist가 새 실행 파일을 가리켜 다음 실행에서 건너뛴다.
+/// 예전 Python을 가리키는 LaunchAgent는 저장된 시각으로 다시 등록하고, 그 뒤에 예전 app/ 폴더와 ~/Applications 런처를
+/// 지운다. 등록돼 있지 않았으면 등록하지 않는다. 다시 등록한 뒤에는 plist가 새 실행 파일을 가리켜 다음 실행에서 건너뛴다.
+/// 등록에 실패하면 예전 plist를 되돌려 두어, 다음 로그인에는 예전 예약이 돌고 다음 실행에서 다시 등록한다.
 pub fn migrate_legacy_with(
     paths: &Paths,
     launchctl: &dyn Fn(&[&str]) -> Output,
 ) -> Result<(), String> {
+    let ours = format!(
+        "<string>{}</string>",
+        escape(&paths.exe().to_string_lossy())
+    );
+    if let Ok(old) = fs::read_to_string(agent(paths))
+        && !old.contains(&ours)
+        && let Err(error) = register_with(
+            paths,
+            super::parse_time(&load_settings(paths).schedule_time),
+            launchctl,
+        )
+    {
+        let _ = fs::write(agent(paths), old); // 되돌리지 못해도 설정 창의 '자동 실행 등록'으로 다시 등록할 수 있다
+        return Err(error);
+    }
     let failed = |error: io::Error| format!("예전 설치를 정리하지 못했습니다: {error}");
     let app = paths.state().join("app");
     if app.exists() {
@@ -140,19 +156,7 @@ pub fn migrate_legacy_with(
     if launcher.exists() {
         fs::remove_file(&launcher).map_err(failed)?;
     }
-    let ours = format!(
-        "<string>{}</string>",
-        escape(&paths.exe().to_string_lossy())
-    );
-    match fs::read_to_string(agent(paths)) {
-        Ok(plist) if !plist.contains(&ours) => register_with(
-            paths,
-            super::parse_time(&load_settings(paths).schedule_time),
-            launchctl,
-        )
-        .map(|_| ()),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 fn launchctl(args: &[&str]) -> Output {
@@ -333,6 +337,40 @@ mod tests {
         assert_eq!(*calls.borrow(), ["bootout", "bootstrap"]);
         migrate_legacy_with(&paths, &fake).unwrap(); // 이미 새 실행 파일을 가리키면 다시 등록하지 않는다
         assert_eq!(calls.borrow().len(), 2);
+    }
+
+    /// 첫 재등록이 실패해도 예전 예약과 설치를 남겨, 다음 실행에서 다시 등록하고 그때 정리한다
+    #[test]
+    fn failed_reregistration_keeps_legacy_install_and_retries_next_time() {
+        let (_root, paths) = profile();
+        let launcher = legacy(&paths, true);
+        let old = fs::read_to_string(agent(&paths)).unwrap();
+        let error = migrate_legacy_with(&paths, &|args| {
+            if args[0] == "bootstrap" {
+                return output(5, "Bootstrap failed: 5: Input/output error\n");
+            }
+            output(0, "")
+        })
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "자동 실행을 등록하지 못했습니다: Bootstrap failed: 5: Input/output error"
+        );
+        assert_eq!(fs::read_to_string(agent(&paths)).unwrap(), old);
+        assert!(paths.state().join("app/setup_mac.py").exists());
+        assert!(launcher.exists());
+
+        let calls = RefCell::new(Vec::new());
+        migrate_legacy_with(&paths, &|args| {
+            calls.borrow_mut().push(args[0].to_string());
+            output(0, "")
+        })
+        .unwrap();
+        assert_eq!(*calls.borrow(), ["bootout", "bootstrap"]);
+        let plist = parse(&fs::read_to_string(agent(&paths)).unwrap());
+        assert_eq!(plist["ProgramArguments"][0], paths.exe().to_str().unwrap());
+        assert!(!paths.state().join("app").exists());
+        assert!(!launcher.exists());
     }
 
     #[test]
