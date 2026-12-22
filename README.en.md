@@ -90,6 +90,20 @@ Open `garmin-box` from the Start menu.
 - Activities deleted on Garmin can remain in the Supabase and gist statistics;
   the sync result shows a warning when that happens.
 
+## 4. Updating
+
+- When you open `garmin-box`, it looks for a new version and downloads it in the
+  background. When you see **새 버전을 받았습니다** (new version downloaded), close
+  the window. The update is installed after the window closes; settings and the
+  daily run are kept.
+- If a sync is running, the update waits until it finishes.
+- Files without a valid release-key signature are never installed. If a download
+  or installation fails, the reason appears in the progress log and it is tried
+  again the next time you open the app.
+- The daily run does not look for updates. Open the window once to update.
+- Version 0.1.0 cannot update itself. Download and run the new `GarminBox.exe`
+  once.
+
 ## Mac
 
 The window and buttons are the same as on Windows. Only Apple Silicon (M1 or
@@ -140,8 +154,10 @@ app.
 
 ### Updating and uninstalling
 
-To update, replace the app in Applications with `garmin-box` from the new dmg
-and open it once; settings are kept. To uninstall, press **자동 실행 해제**
+Updates work as on Windows: open the window, then close it (see
+[4. Updating](#4-updating)). An app opened directly from the dmg cannot be
+replaced, so open it from Applications. To update by hand, replace the app in
+Applications with `garmin-box` from the new dmg and open it once. To uninstall, press **자동 실행 해제**
 (stop daily run) in the app, then delete `garmin-box` from Applications and
 `~/Library/Application Support/garmin-box`. To remove the saved password and
 tokens as well, delete `~/.GarminDb` and `~/.garmin-box.env`.
@@ -203,5 +219,35 @@ Run the Python tests like this:
     .venv/bin/python -m unittest discover -s tests -t . -v
 
 To preview the statistics only, run `.venv/bin/python update_gist.py --dry-run`.
+
+### Releasing
+
+Run the release once on a Windows PC and once on an Apple Silicon Mac. Both need
+a `gh` login and `cargo install cargo-packager --locked`.
+
+1. Raise `version` in `desktop/Cargo.toml`, run `cargo check` to update
+   `Cargo.lock`, then commit and push both. Installed apps only accept a higher
+   version.
+2. On one machine, run `pwsh build/release.ps1 -Publish`. After the build and all
+   tests it signs the update file and uploads it with `latest.json` to a GitHub
+   draft. Installed apps cannot see drafts.
+3. Write the release notes in the draft. Keep the first line,
+   `<!-- commit: ... -->`; it proves that both machines built the same source.
+4. On the other machine, check out the same commit and run the same command. When
+   the files for both platforms match, it publishes the release and marks it as
+   latest. Do not run it on both machines at the same time.
+
+The script writes `latest.json`. Apps read the version, download URLs, and
+signatures from that file in the latest release. Never replace files in a
+published release; raise the version and release again.
+
+**Signing key:** the private key is `~/.garmin-box-release/updater.key`
+(`%USERPROFILE%\.garmin-box-release\updater.key` on Windows); copy it to the other
+machine too. The public key is `PUBLIC_KEY` in `desktop/src/update.rs`. The key
+was created with
+`cargo packager signer generate --path ~/.garmin-box-release/updater.key`. Back up
+the key and its password separately. Without them, installed apps can no longer
+update themselves and users must download the new app by hand. Never commit the
+private key.
 
 Never commit secrets. See `.gitignore` for `.env`, logs, and token files.
