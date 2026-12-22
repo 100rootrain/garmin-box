@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""garmin-box 수집 진입점. Windows에서는 GarminBox.exe가 `-I -X utf8 --await-start`로, Mac에서는 setup_mac.py가 실행한다.
+"""garmin-box 수집 진입점. 설정 앱 GarminBox(Windows·Mac)가 `-I -X utf8 --await-start`로 실행한다.
 
 모드: check(연결 확인) / setup(테이블 생성 + 최초 전체 수집) / sync(매일 수집).
 stdout은 한 줄 JSON 이벤트, 종료 코드는 EXIT_*. 파일 로그는 비밀값을 지운 뒤에만 쓴다.

@@ -5,7 +5,7 @@
 Stores Garmin Connect activities in Supabase and shows yearly and all-time
 statistics in a GitHub profile gist. On Windows, a single `GarminBox.exe`
 handles installation, connection checks, the first sync, and the daily task. On a
-Mac, a terminal script does the same ([Mac](#mac)).
+Mac, the `garmin-box` app shows the same window ([Mac](#mac)).
 
 > **Note:** Garmin blocks logins from cloud/data-center IP addresses (such as OCI)
 > with HTTP 429. Download Garmin data only from a PC on a normal home or office
@@ -13,7 +13,7 @@ Mac, a terminal script does the same ([Mac](#mac)).
 
 ## Requirements
 
-- A Windows 10/11 64-bit PC or a Mac with macOS 11 or later, and internet access.
+- A Windows 10/11 64-bit PC or an Apple Silicon (M1 or later) Mac, and internet access.
   Python and Git are not needed.
 - Your Garmin Connect email and password. If two-step verification is on, you
   enter the code during the connection check.
@@ -79,6 +79,9 @@ Open `garmin-box` from the Start menu.
   tokens are hidden; leaving a field empty keeps the saved value.
 - To change settings, edit the values and press **연결 확인 → 설정 시작**.
 - **지금 동기화** (sync now) runs a sync immediately.
+- To change only the run time, edit **매일 실행 시각** (daily run time) and press
+  **자동 실행 등록** (register daily run). **자동 실행 해제** (stop daily run)
+  removes it. The registered time is shown at the bottom of the window.
 - If the latest result says Garmin re-authentication is needed, leave the
   password field empty and press **연결 확인** to sign in again (enter the code
   if asked).
@@ -89,24 +92,26 @@ Open `garmin-box` from the Start menu.
 
 ## Mac
 
+The window and buttons are the same as on Windows. Only Apple Silicon (M1 or
+later) Macs are supported.
+
 ### Install
 
-Run this in Terminal:
-
-    curl -fsSL https://github.com/100rootrain/garmin-box/archive/refs/heads/master.tar.gz | tar xz
-    ./garmin-box-master/setup_mac.sh
-
-1. It installs its Python runtime into
+1. Download `garmin-box_<version>_aarch64.dmg` from the
+   [latest release](https://github.com/100rootrain/garmin-box/releases/latest),
+   open it, and drag `garmin-box` into the **Applications** folder.
+2. Open `garmin-box` from Applications. The app has no Apple developer
+   signature, so the first attempt says it cannot be opened. Click
+   **Open Anyway** in **System Settings → Privacy & Security**, then open it
+   again. If you use Terminal, running
+   `xattr -d com.apple.quarantine ~/Downloads/garmin-box_<version>_aarch64.dmg`
+   before opening the dmg skips this step.
+3. The app installs itself and its Python runtime into
    `~/Library/Application Support/garmin-box`. No administrator rights are
-   needed, and you can delete the downloaded `garmin-box-master` folder
-   afterwards.
-2. Enter the Garmin email and password, Supabase connection string, GitHub
-   token, gist URL or ID, and the daily run time. The password, connection
-   string, and token are not shown while you type.
-3. It checks the connections and asks again if one fails. This step does not
-   save settings or change tables or the gist.
-4. Choose the gist file and confirm. It saves the settings, runs the first sync,
-   and registers the daily run.
+   needed.
+4. The rest is the same as on Windows: enter the values, then
+   **연결 확인** (check connections), choose the gist file, and
+   **설정 시작** (start setup); see steps 3–6 of [1. Install](#1-install).
 
 Passwords and tokens are stored as plain text in
 `~/.GarminDb/GarminConnectConfig.json` and `~/.garmin-box.env`. Only your own
@@ -122,21 +127,24 @@ account can read them; the files are not encrypted.
 
 ### Reopening
 
-Double-click `~/Applications/garmin-box.command` in Finder. It shows the latest
-result and a menu:
+Open `garmin-box` from Applications or Spotlight. It works as described in
+[3. Reopening](#3-reopening).
 
-- **1) 지금 동기화**: sync now
-- **2) 설정 변경·재인증**: change settings or sign in again. Leaving the password,
-  connection string, or token empty keeps the saved value. If the latest result
-  says `재인증 필요` (re-authentication needed), leave the password empty and
-  enter the code if asked.
-- **3) 자동 실행 등록·시각 변경**: register the daily run or change its time
-- **4) 자동 실행 해제**: stop the daily run
+### Moving from the terminal install
 
-To update, run the install commands again; settings are kept. To uninstall,
-choose **4)**, then delete `~/Library/Application Support/garmin-box` and
-`~/Applications/garmin-box.command`. To remove the saved password and tokens as
-well, delete `~/.GarminDb` and `~/.garmin-box.env`.
+If you installed with the old terminal commands, install the new app and open
+it once. Saved settings and activity data are kept. The app removes
+`~/Applications/garmin-box.command` and the old collection code, and if the
+daily run was registered it registers it again at the same time for the new
+app.
+
+### Updating and uninstalling
+
+To update, replace the app in Applications with `garmin-box` from the new dmg
+and open it once; settings are kept. To uninstall, press **자동 실행 해제**
+(stop daily run) in the app, then delete `garmin-box` from Applications and
+`~/Library/Application Support/garmin-box`. To remove the saved password and
+tokens as well, delete `~/.GarminDb` and `~/.garmin-box.env`.
 
 ## Advanced
 
@@ -155,7 +163,7 @@ On a Mac, `./run_garmin_batch.sh` syncs with the installed program.
 If you registered `run_garmin_batch_hidden.vbs` or `run_garmin_batch.ps1` in
 Task Scheduler yourself, setup finds that task, names it, and does not enable
 the new task. Set the named task to **Disabled** in Task Scheduler, then press
-**예약 다시 등록** (register schedule again). Old tasks are never deleted
+**자동 실행 등록** (register daily run). Old tasks are never deleted
 automatically.
 
 ### Linux / OCI
@@ -176,16 +184,19 @@ on the server. Set `SUPA_DSN`, `GITHUB_TOKEN`, and `GIST_ID` in the same file.
 
 ### Development
 
-On Windows, tests run on the same Python runtime that ships. The C# tests need
-the .NET 10 SDK.
+The setup app (Rust) lives in `desktop/`. On Windows or an Apple Silicon Mac you
+need PowerShell 7.3 or later (`pwsh`) and [Rust](https://rustup.rs/); the Rust
+version is pinned by `desktop/rust-toolchain.toml`. Packaging on a Mac also
+needs `cargo install cargo-packager --locked`.
 
-    powershell -ExecutionPolicy Bypass -File build\build-runtime.ps1
-    $PY = (Resolve-Path build\out\runtime\python\python.exe)
-    & $PY -I -X utf8 -m unittest discover -s tests -t . -v
-    dotnet test GarminBox.slnx
-    powershell -ExecutionPolicy Bypass -File build\release.ps1
+    pwsh build/build-runtime.ps1   # bundled Python runtime and app payload (build/out)
+    cd desktop && cargo test       # test Python: GARMIN_BOX_TEST_PYTHON (default python3)
+    pwsh build/release.ps1         # verify bundle, run all tests, then GarminBox.exe or the dmg in build/out/publish
 
-On a Mac, run the Python tests like this. The C# tests run only on Windows.
+On Windows, point the Rust tests at the bundled Python with
+`$env:GARMIN_BOX_TEST_PYTHON = (Resolve-Path build\out\runtime\python\python.exe)`.
+
+Run the Python tests like this:
 
     python3.13 -m venv .venv
     .venv/bin/pip install --no-deps -r build/windows-requirements.lock

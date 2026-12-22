@@ -1,0 +1,60 @@
+[package]
+name = "garmin-box"
+version = "0.2.0"
+edition = "2024"
+
+[lib]
+name = "garmin_box"
+path = "src/lib.rs"
+
+# 이전 C# 앱이 등록한 Windows 예약 작업이 GarminBox.exe를 가리키므로 실행 파일 이름을 그대로 둔다
+[[bin]]
+name = "GarminBox"
+path = "src/main.rs"
+
+[dependencies]
+# 런타임 묶음(tar.gz) 풀기와 무결성 확인. flate2·sha2는 gpui-kit 의존 트리에 이미 있는 버전이다
+chrono = "0.4.45"
+flate2 = "1.1.11"
+# 작업 스케줄러 정의 XML 검사. Windows 의존 트리(usvg)에 이미 있는 버전
+roxmltree = "0.20.0"
+gpui-kit = "=0.10.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sha2 = "0.10.9"
+tar = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+# Windows: 뮤텍스·Job·ACL·작업 스케줄러(COM)·바로가기·메시지 창. gpui-kit 의존 트리에 이미 있는 버전
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_System_TaskScheduler",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+gpui-kit = { version = "=0.10.0", features = ["test-support"] }
+tempfile = "3.27.0"
+
+# Mac 포장 (cargo packager --release --formats app,dmg). Windows는 포장 없이 GarminBox.exe 하나를 배포한다.
+[package.metadata.packager]
+product-name = "garmin-box"
+identifier = "kr.kro.rootrain.garmin-box"
+formats = ["app", "dmg"]
+before-packaging-command = "cargo build --release"
+
+# 애플 개발자 서명이 없어 ad-hoc(`-`)으로 서명한다: 아무 서명도 없는 번들을 웹에서 받으면 애플 실리콘이
+# "손상되었기 때문에 열 수 없습니다"를 띄운다. ad-hoc이면 처음 열 때 "그래도 열기"로 연다 (suite-desktop-rust와 같다).
+[package.metadata.packager.macos]
+signing-identity = "-"

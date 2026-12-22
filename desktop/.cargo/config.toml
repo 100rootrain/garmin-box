@@ -1,0 +1,4 @@
+# 단일 EXE 배포: Visual C++ 재배포 패키지(VCRUNTIME140.dll)가 없는 PC에서도 뜨게 C 런타임을 정적 링크한다.
+# RUSTFLAGS 환경 변수를 주면 이 설정은 무시된다(build/release.ps1이 결과물을 확인한다).
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
