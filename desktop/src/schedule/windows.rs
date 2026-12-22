@@ -124,7 +124,7 @@ pub fn is_ours(xml: &str, exe: &str) -> bool {
 }
 
 /// 다시 읽은 정의로 본 이 실행 파일 작업의 상태. 켜져 있고 다음 실행이 종료 시각 전인 매일(DaysInterval 1) 트리거의
-/// 시:분이 실제 실행 시각이다: 등록이 거절돼도 작업은 이 시각에 돈다. 그런 트리거가 없거나 작업이 꺼졌으면 NotDaily
+/// 시작 시각(초까지)이 실제 실행 시각이다: 등록이 거절돼도 작업은 이 시각에 돈다. 그런 트리거가 없거나 작업이 꺼졌으면 NotDaily
 pub fn registration_of(xml: &str, exe: &str, enabled: bool, now: DateTime<Local>) -> Registration {
     if !is_ours(xml, exe) {
         return Registration::Missing;
@@ -147,7 +147,7 @@ pub fn registration_of(xml: &str, exe: &str, enabled: bool, now: DateTime<Local>
         })
         .find_map(|trigger| {
             let (_, time) = text(child(Some(trigger), "StartBoundary"))?.split_once('T')?;
-            let at = NaiveTime::parse_from_str(time.get(..5)?, "%H:%M").ok()?;
+            let at = NaiveTime::parse_from_str(time.get(..8)?, "%H:%M:%S").ok()?;
             let next = next_run(at, now.naive_local());
             text(child(Some(trigger), "EndBoundary"))
                 .is_none_or(|end| !ended(end, next))
@@ -465,6 +465,14 @@ mod tests {
         assert_eq!(
             state(&ending("2027-01-01T00:00:00+09:00"), true),
             Daily(at())
+        );
+        // 시작 시각의 초까지 종료 시각과 비교한다: 09:10:45 실행은 09:10:30 종료 뒤이고, 09:10:20에는 아직 남아 있다
+        let with_seconds = |end: &str| ending(end).replace("T09:10:00<", "T09:10:45<");
+        assert_eq!(state(&with_seconds("2026-12-22T09:10:30"), true), NotDaily);
+        let just_before = Local.with_ymd_and_hms(2026, 12, 22, 9, 10, 20).unwrap();
+        assert_eq!(
+            registration_of(&with_seconds("2026-12-22T09:10:55"), EXE, true, just_before),
+            Daily(NaiveTime::from_hms_opt(9, 10, 45).unwrap())
         );
         // 실행 기회가 남지 않은 트리거 뒤의 유효한 매일 트리거가 실제 실행 시각이다
         let later = ending("2026-12-22T09:01:00").replace(
