@@ -38,8 +38,9 @@ pub fn sync_command(paths: &Paths, scheduled: bool) -> i32 {
         &Launch::installed(paths),
         payload,
         scheduled,
+        // 잠자기에서 깨어나거나 로그인한 직후에는 Wi-Fi가 아직 없다. 그래도 없으면 실행해 실패를 기록한다
         &mut || {
-            wait_for_network(
+            wait_until(
                 github_reachable,
                 Duration::from_secs(5 * 60),
                 Duration::from_secs(5),
@@ -62,7 +63,8 @@ fn show(message: &str) {
 
 /// 예약 실행(Mac)은 setup_mac.scheduled 순서를 따른다: 그날 실행했으면 건너뛰고, 네트워크를 기다린 뒤 잠금 안에서
 /// 다시 확인한다. 기다리는 동안 수동 동기화가 끝났으면 실행하지 않고, 연결하지 못해 실패한 것만 다시 한다.
-/// Windows 예약은 작업 스케줄러가 놓친 실행을 보충하므로 Program.Sync처럼 바로 실행한다.
+/// Windows 예약은 작업 스케줄러가 놓친 실행을 보충하므로 Program.Sync처럼 바로 실행한다. 다만 작업 잠금을 기다렸다면
+/// 그동안 수동 동기화가 끝났는지 Mac처럼 확인한다.
 pub(crate) fn sync_with(
     paths: &Paths,
     launch: &Launch,
@@ -88,7 +90,20 @@ pub(crate) fn sync_with(
             return 1; // 기다리는 동안 끝내라고 했다. 기록을 남기지 않아 다음 로그인 때 다시 보충한다
         }
     }
-    let held = match AppLock::try_acquire(paths, LockName::Work) {
+    let mut lock = AppLock::try_acquire(paths, LockName::Work);
+    // 업데이트를 설치하는 중이면 끝난 뒤 돈다. 그냥 끝나면 Windows 작업은 다음 날까지 다시 돌지 않는다
+    let waited = scheduled && matches!(lock, Ok(None));
+    if waited {
+        wait_until(
+            || {
+                lock = AppLock::try_acquire(paths, LockName::Work);
+                !matches!(lock, Ok(None))
+            },
+            Duration::from_secs(4 * 60), // 동기화 제한 시간(55분)을 더해도 작업 스케줄러의 1시간 제한 안이다
+            Duration::from_millis(100),
+        );
+    }
+    let held = match lock {
         Ok(Some(held)) => held,
         Ok(None) => {
             if !scheduled {
@@ -103,7 +118,7 @@ pub(crate) fn sync_with(
             return 1;
         }
     };
-    if catch_up
+    if (catch_up || waited)
         && read_status(paths).is_some_and(|status| status["kind"] != "network")
         && ran_today()
     {
@@ -164,13 +179,12 @@ pub fn already_ran(at: NaiveTime, now: NaiveDateTime, status: Option<&Value>) ->
     due <= finished && finished <= now
 }
 
-/// 잠자기에서 깨어나거나 로그인한 직후에는 Wi-Fi가 아직 없다. 최대 max 기다리고, 그래도 없으면 실행해 실패를 기록한다.
-/// 끝내라는 신호(STOP)를 받으면 바로 멈춘다.
-pub fn wait_for_network(mut reachable: impl FnMut() -> bool, max: Duration, pause: Duration) {
+/// `ready`가 될 때까지 최대 max 기다린다. 끝내라는 신호(STOP)를 받으면 바로 멈춘다.
+pub fn wait_until(mut ready: impl FnMut() -> bool, max: Duration, pause: Duration) {
     let stopped = || STOP.load(std::sync::atomic::Ordering::SeqCst);
     let until = Instant::now() + max;
     while Instant::now() < until && !stopped() {
-        if reachable() {
+        if ready() {
             return;
         }
         // sleep은 신호를 받아도 끝까지 자므로 잘게 나눠 자며 확인한다
@@ -280,7 +294,7 @@ mod tests {
     #[test]
     fn network_wait_stops_when_reachable_or_after_max() {
         let calls = Cell::new(0);
-        wait_for_network(
+        wait_until(
             || {
                 calls.set(calls.get() + 1);
                 calls.get() == 3
@@ -290,7 +304,7 @@ mod tests {
         );
         assert_eq!(calls.get(), 3);
         let started = Instant::now();
-        wait_for_network(
+        wait_until(
             || false,
             Duration::from_millis(50),
             Duration::from_millis(5),
@@ -454,7 +468,7 @@ mod tests {
             true,
             &mut || {
                 // 연결 확인이 실패하는 순간 신호가 오면 다음 간격(실제로는 5초)을 채우지 않는다
-                wait_for_network(
+                wait_until(
                     || {
                         STOP.store(true, SeqCst);
                         false
@@ -541,6 +555,55 @@ mod tests {
                 "시작하지 못했습니다: Python 번들 무결성 확인에 실패했습니다. 프로그램을 다시 내려받으세요."
             ]
         );
+    }
+
+    /// 다른 스레드가 작업 잠금을 잡고 있다가 `then`을 하고 놓는다. 잡은 뒤에 돌아온다
+    fn hold_work(
+        paths: &Paths,
+        then: impl FnOnce(&Paths) + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        let paths = paths.clone();
+        let (locked, wait) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _held = AppLock::try_acquire(&paths, LockName::Work)
+                .unwrap()
+                .unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            then(&paths);
+        });
+        wait.recv().unwrap();
+        holder
+    }
+
+    /// 그냥 끝나면 Windows 작업은 다음 날까지 다시 돌지 않아 그날 동기화가 빠진다
+    #[test]
+    fn scheduled_run_waits_for_update_install_to_finish() {
+        let _serial = crate::test_support::serial();
+        let p = profile(&minute_ago(), 3);
+        let install = hold_work(&p.paths, |_| {});
+        let code = sync_with(&p.paths, &p.launch, None, true, &mut || {}, &mut |_| {
+            panic!("예약 실행은 알리지 않는다")
+        });
+        install.join().unwrap();
+        assert_eq!(code, 3);
+        assert_eq!(ran(&p).unwrap(), "--await-start sync --no-prompt");
+    }
+
+    #[test]
+    fn manual_sync_that_scheduled_run_waited_for_replaces_it() {
+        let _serial = crate::test_support::serial();
+        let p = profile(&minute_ago(), 3);
+        let manual = hold_work(&p.paths, |paths| {
+            write_status(
+                &paths.status(),
+                json!({"finished_at": Local::now().to_rfc3339(), "result": "success"}),
+            )
+        });
+        let code = sync_with(&p.paths, &p.launch, None, true, &mut || {}, &mut |_| {});
+        manual.join().unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(ran(&p), None);
     }
 
     #[test]
