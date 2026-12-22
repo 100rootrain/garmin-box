@@ -13,6 +13,8 @@ use crate::install;
 use crate::paths::Paths;
 use crate::runner::{Launch, Mode, RunOptions, run_recorded};
 use crate::schedule::parse_time;
+#[cfg(target_os = "macos")]
+use crate::update;
 
 /// 로그아웃 등으로 launchd가 끝내라고 하거나(SIGTERM·SIGHUP) 터미널에서 Ctrl+C(SIGINT)를 누르면
 /// 하위 프로세스 묶음을 정리하고 실패를 기록한다. Python은 다른 프로세스 그룹이라 SIGINT를 직접 받지 않는다.
@@ -127,7 +129,7 @@ pub(crate) fn sync_with(
     // 업데이트가 앱 번들만 바꾸고 끊겼으면(창을 닫자마자 Mac을 끔) 설치를 이어서 하고, 새 프로그램으로 처음부터 다시 돈다.
     // 성공하면 돌아오지 않고 잠금도 풀린다. 새 프로그램을 띄우지 못하면 이번만 예전 버전으로 돈다
     #[cfg(target_os = "macos")]
-    if install::place_pending(paths) {
+    if update::place_pending(paths) {
         use std::os::unix::process::CommandExt as _;
         let _ = std::process::Command::new(paths.exe())
             .arg("--sync")

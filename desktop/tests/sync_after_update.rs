@@ -11,15 +11,16 @@ fn sync_moves_pending_program_into_place_and_restarts_as_it() {
     let home = tempfile::tempdir().unwrap();
     let state = home.path().join("Library/Application Support/garmin-box");
     let paths = Paths::under(home.path(), &state);
-    fs::create_dir_all(&state).unwrap();
+    let next = paths.pending_dir().join("9.9.9");
+    fs::create_dir_all(paths.pending_dir()).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_GarminBox"), paths.exe()).unwrap();
-    // 새 버전 대역: 받은 인수와, 예전 프로그램이 작업 잠금을 놓았는지를 남긴다
+    // 새 버전 대역: 받은 인수, 예전 프로그램이 잠금을 놓기 전에 적은 버전, 작업 잠금을 놓았는지를 남긴다
     fs::write(
-        paths.pending_exe(),
-        "#!/bin/sh\ncd \"$(dirname \"$0\")\"\necho \"$@\" > ran.txt\n/usr/bin/lockf -ks -t 0 sync.lock true && echo unlocked >> ran.txt\nexit 7\n",
+        &next,
+        "#!/bin/sh\ncd \"$(dirname \"$0\")\"\necho \"$@\" $(cat version.txt) > ran.txt\n/usr/bin/lockf -ks -t 0 sync.lock true && echo unlocked >> ran.txt\nexit 7\n",
     )
     .unwrap();
-    fs::set_permissions(paths.pending_exe(), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&next, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(paths.update_error(), "기다리다 그만두었습니다").unwrap();
     let status = Command::new(paths.exe())
         .arg("--sync")
@@ -29,9 +30,9 @@ fn sync_moves_pending_program_into_place_and_restarts_as_it() {
     assert_eq!(status.code(), Some(7));
     assert_eq!(
         fs::read_to_string(state.join("ran.txt")).unwrap(),
-        "--sync\nunlocked\n"
+        "--sync 9.9.9\nunlocked\n"
     );
-    assert!(!paths.pending_exe().exists());
+    assert!(!next.exists());
     assert!(fs::read(paths.exe()).unwrap().starts_with(b"#!/bin/sh")); // 다음 실행부터는 바로 새 버전이다
     assert!(!paths.update_error().exists()); // 이제 설치됐으므로 옛 까닭이다
 }

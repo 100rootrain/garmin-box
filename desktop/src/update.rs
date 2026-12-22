@@ -267,9 +267,7 @@ fn launch(paths: &Paths, update: &Downloaded) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let program = {
         let bundle = replaceable_bundle()?;
-        replace_bundle(&bundle, &update.file, &paths.pending_exe())?;
-        // 이제 더 예전 버전의 설치가 늦게 차례가 와도 설치 폴더를 바꾸지 않는다
-        let _ = fs::write(paths.installed_version(), update.version.to_string());
+        replace_bundle(paths, &bundle, update)?;
         bundle.join("Contents/MacOS/GarminBox")
     };
     let mut command = Command::new(program);
@@ -285,6 +283,38 @@ fn launch(paths: &Paths, update: &Downloaded) -> Result<(), String> {
         .spawn()
         .map(drop)
         .map_err(|error| format!("새 버전({})을 실행하지 못했습니다: {error}", update.version))
+}
+
+/// 설치된 실행 파일의 버전
+fn installed_version(paths: &Paths) -> Option<Version> {
+    Version::parse(&fs::read_to_string(paths.installed_version()).ok()?)
+}
+
+/// 앱 번들은 바꿨는데 아직 설치하지 못한 새 실행 파일(Mac만). 설치된 것보다 예전 것은 그때 지우지 못한 것이라 보지 않는다
+fn pending(paths: &Paths) -> Option<(Version, PathBuf)> {
+    let entries = fs::read_dir(paths.pending_dir());
+    entries
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| Some((Version::parse(entry.file_name().to_str()?)?, entry.path())))
+        .max()
+        .filter(|(version, _)| Some(*version) >= installed_version(paths))
+}
+
+/// 끊긴 설치의 새 실행 파일을 제자리로 옮긴다. 옮겼으면 true. 작업 잠금을 쥐고 부른다.
+/// 버전부터 적는다: 옮기고 적기 전에 끊기면, 기다리던 예전 설치가 되돌린다
+#[cfg(target_os = "macos")]
+pub fn place_pending(paths: &Paths) -> bool {
+    let placed = pending(paths).is_some_and(|(version, file)| {
+        fs::write(paths.installed_version(), version.to_string())
+            .and_then(|()| fs::rename(file, paths.exe()))
+            .is_ok()
+    });
+    if placed {
+        let _ = fs::remove_file(paths.update_error()); // 끊긴 설치가 남긴 까닭은 옛것이다
+    }
+    placed
 }
 
 /// `--install`: 받은 새 프로그램이 자신을 설치한다.
@@ -308,15 +338,18 @@ fn install_when_idle(
 ) -> Result<(), String> {
     let until = Instant::now() + max_wait;
     let acquire = |name| AppLock::try_acquire(paths, name).map_err(|error| error.to_string());
-    let installed = || Version::parse(&fs::read_to_string(paths.installed_version()).ok()?);
     let mut failures = 0;
     while Instant::now() < until {
         // 창 잠금은 닫혔는지만 보고 바로 놓는다: 쥐고 있으면 설치하는 동안 연 새 창이 뜨지 않는다
         if acquire(LockName::Window)?.is_some()
             && let Some(_work) = acquire(LockName::Work)?
         {
+            // 앱은 벌써 더 새 버전이다. 그 설치나 다음 동기화가 마친다
+            if pending(paths).is_some_and(|(version, _)| version > current()) {
+                return Ok(());
+            }
             // 같은 버전이면 다시 한다: 앞선 설치가 런타임에서 끊겼을 수 있다
-            let newer = installed() > Some(current());
+            let newer = installed_version(paths) > Some(current());
             match if newer { Ok(()) } else { deploy() } {
                 Err(error) if failures == 10 => return Err(error),
                 Err(_) => failures += 1,
@@ -328,9 +361,8 @@ fn install_when_idle(
         }
         std::thread::sleep(pause);
     }
-    // 같이 기다리던 다른 설치가 끝냈다. Mac은 버전을 먼저 적으므로 새 실행 파일이 제자리로 갔는지도 본다
-    if installed() >= Some(current()) && !paths.pending_exe().exists() {
-        return Ok(());
+    if installed_version(paths) >= Some(current()) {
+        return Ok(()); // 같이 기다리던 다른 설치가 끝냈다
     }
     Err("설정 창이 열려 있거나 동기화가 끝나지 않아 기다리다 그만두었습니다".into())
 }
@@ -369,16 +401,16 @@ fn staging(bundle: &Path) -> std::io::Result<tempfile::TempDir> {
 
 /// 압축 속의 새 번들과 지금 번들을 한 번에 맞바꾼다. 실패하면 지금 번들이 그대로 남는다.
 /// 두 번에 나눠 옮기면 그 사이에 끝났을 때 앱이 없어진다. 실행 중인 앱은 옮겨져도 끝까지 돈다.
-/// 새 번들이 보이기 전에 새 실행 파일을 `pending`에 놓는다: 설치가 그 뒤에 끊겨도 다음 동기화가 이어서 한다.
+/// 새 번들이 보이기 전에 새 실행 파일을 `pending_dir`에 놓는다: 설치가 그 뒤에 끊겨도 다음 동기화가 이어서 한다.
 #[cfg(target_os = "macos")]
-fn replace_bundle(bundle: &Path, archive: &Path, pending: &Path) -> Result<(), String> {
+fn replace_bundle(paths: &Paths, bundle: &Path, update: &Downloaded) -> Result<(), String> {
     let result = staging(bundle)
         .map_err(|error| error.to_string())
         .and_then(|staging| {
             // -p: 이 앱의 umask(077)가 번들 권한에 묻으면 같은 Mac의 다른 사용자가 앱을 열지 못한다
             let unpacked = Command::new("/usr/bin/tar")
                 .arg("-xzpf")
-                .arg(archive)
+                .arg(&update.file)
                 .arg("-C")
                 .arg(staging.path())
                 .output()
@@ -388,12 +420,18 @@ fn replace_bundle(bundle: &Path, archive: &Path, pending: &Path) -> Result<(), S
             if !unpacked.status.success() || !exe.is_file() {
                 return Err(String::from_utf8_lossy(&unpacked.stderr).trim().to_string());
             }
-            let partial = pending.with_extension("part"); // 쓰다 끊긴 파일을 다음 동기화가 설치하지 않게
-            fs::copy(&exe, &partial)
-                .and_then(|_| fs::rename(&partial, pending))
+            let next = paths.pending_dir();
+            let pending = next.join(update.version.to_string());
+            let first = !pending.exists(); // 있으면 먼저 끊긴 설치가 놓은 것이라, 맞바꾸지 못해도 지우지 않는다
+            let partial = next.join("part"); // 쓰다 끊긴 파일을 다음 동기화가 설치하지 않게
+            fs::create_dir_all(&next)
+                .and_then(|()| fs::copy(&exe, &partial))
+                .and_then(|_| fs::rename(&partial, &pending))
                 .map_err(|error| error.to_string())?;
             swap(&new, bundle).map_err(|error| {
-                let _ = fs::remove_file(pending); // 앱이 예전 버전 그대로면 설치 폴더도 그대로 둔다
+                if first {
+                    let _ = fs::remove_file(&pending); // 앱이 예전 버전 그대로면 설치 폴더도 그대로 둔다
+                }
                 error.to_string()
             })
         }); // 여기서 임시 폴더를 지운다. 바꿨으면 예전 번들, 아니면 새 번들이 들어 있다
@@ -683,12 +721,8 @@ mod tests {
         let wait = Duration::from_millis(50);
         let error = install_when_idle(&paths, &mut deploy, wait, TICK).unwrap_err();
         assert!(error.contains("동기화가 끝나지 않아"), "{error}");
-        // Mac은 앱 번들을 바꿀 때 버전부터 적는다. 새 실행 파일이 아직 제자리에 없으면 끝난 것이 아니다
-        fs::write(paths.installed_version(), env!("CARGO_PKG_VERSION")).unwrap();
-        fs::write(paths.pending_exe(), "새 실행 파일").unwrap();
-        assert!(install_when_idle(&paths, &mut deploy, wait, TICK).is_err());
         // 같이 기다리던 다른 설치가 끝냈으면 실패가 아니다
-        fs::remove_file(paths.pending_exe()).unwrap();
+        fs::write(paths.installed_version(), env!("CARGO_PKG_VERSION")).unwrap();
         assert_eq!(install_when_idle(&paths, &mut deploy, wait, TICK), Ok(()));
     }
 
@@ -724,6 +758,37 @@ mod tests {
         }
     }
 
+    /// 앱은 더 새 버전으로 바뀌었는데 그 설치가 끊겼으면, 기다리던 예전 설치는 아무것도 바꾸지 않는다
+    #[test]
+    fn late_install_leaves_interrupted_newer_version_alone() {
+        let _serial = crate::test_support::serial();
+        let (_root, paths) = profile();
+        let newer = paths.pending_dir().join("99.0.0");
+        fs::create_dir(paths.pending_dir()).unwrap();
+        fs::write(&newer, "새 실행 파일").unwrap();
+        fs::write(paths.installed_version(), "0.0.1").unwrap();
+        let mut deploy = || panic!("예전 버전으로 되돌린다");
+        let wait = Duration::from_secs(20);
+        assert_eq!(install_when_idle(&paths, &mut deploy, wait, TICK), Ok(()));
+        assert!(newer.exists()); // 다음 동기화가 이어서 설치한다
+    }
+
+    /// 이어받으면서 버전도 적어야 기다리던 예전 설치가 되돌리지 않는다
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn newest_pending_program_is_placed_with_its_version() {
+        let (_root, paths) = profile();
+        fs::create_dir(paths.pending_dir()).unwrap();
+        for name in ["0.9.0", "0.10.0", "part"] {
+            fs::write(paths.pending_dir().join(name), name).unwrap();
+        }
+        fs::write(paths.installed_version(), "0.8.0").unwrap();
+        assert!(place_pending(&paths));
+        assert_eq!(fs::read_to_string(paths.exe()).unwrap(), "0.10.0");
+        assert_eq!(installed_version(&paths), Some(Version(0, 10, 0)));
+        assert!(!place_pending(&paths)); // 남은 0.9.0으로 되돌리지 않는다
+    }
+
     #[test]
     fn install_error_is_shown_once() {
         let (_root, paths) = profile();
@@ -742,17 +807,18 @@ mod tests {
         bundle
     }
 
-    /// 릴리스처럼 묶은 새 버전. 실행 파일 내용은 `new`다
+    /// 릴리스처럼 묶어 받아 둔 새 버전. 실행 파일 내용은 `new`다
     #[cfg(target_os = "macos")]
-    fn pack(build: &Path, to: &Path) -> PathBuf {
+    fn pack(build: &Path, to: &Path) -> Downloaded {
         use std::os::unix::fs::PermissionsExt as _;
         let new = app(build, "new");
         fs::set_permissions(&new, fs::Permissions::from_mode(0o755)).unwrap();
-        let archive = to.join("new.tar.gz");
+        let file = to.join("new.tar.gz");
         let mut tar = Command::new("/usr/bin/tar");
-        tar.arg("-czf").arg(&archive).arg("-C").arg(build);
+        tar.arg("-czf").arg(&file).arg("-C").arg(build);
         assert!(tar.arg("garmin-box.app").status().unwrap().success());
-        archive
+        let version = SIGNED;
+        Downloaded { version, file }
     }
 
     #[cfg(target_os = "macos")]
@@ -768,21 +834,22 @@ mod tests {
     fn bundle_is_swapped_whole_and_stays_readable_to_others() {
         use std::os::unix::fs::PermissionsExt as _;
         let _serial = crate::test_support::serial(); // umask는 프로세스 전체에 걸린다
-        let root = tempfile::tempdir().unwrap();
+        let (root, paths) = profile();
         let (applications, build) = (root.path().join("Applications"), root.path().join("build"));
         let bundle = app(&applications, "old");
         fs::write(bundle.join("Contents/removed-in-new"), "").unwrap();
-        let archive = pack(&build, root.path());
-        let pending = root.path().join("GarminBox.next");
+        let update = pack(&build, root.path());
         let before = unsafe { libc::umask(0o077) }; // main과 같게
-        let result = replace_bundle(&bundle, &archive, &pending);
+        let result = replace_bundle(&paths, &bundle, &update);
         unsafe { libc::umask(before) };
         assert_eq!(result, Ok(()));
         assert_eq!(
             installed(&applications),
             ("new".into(), vec!["garmin-box.app".into()])
         );
-        assert_eq!(fs::read_to_string(&pending).unwrap(), "new"); // 설치가 끊기면 다음 동기화가 이것으로 이어서 설치한다
+        let (version, exe) = pending(&paths).unwrap(); // 설치가 끊기면 다음 동기화가 이것으로 이어서 설치한다
+        assert_eq!(version, SIGNED);
+        assert_eq!(fs::read_to_string(exe).unwrap(), "new");
         assert!(!bundle.join("Contents/removed-in-new").exists());
         assert_eq!(
             fs::metadata(&bundle).unwrap().permissions().mode() & 0o777,
@@ -794,13 +861,12 @@ mod tests {
     #[test]
     fn broken_archive_keeps_the_current_app() {
         let _serial = crate::test_support::serial();
-        let root = tempfile::tempdir().unwrap();
+        let (root, paths) = profile();
         let applications = root.path().join("Applications");
         let bundle = app(&applications, "old");
-        let archive = root.path().join("broken.tar.gz");
-        let pending = root.path().join("GarminBox.next");
-        fs::write(&archive, "압축 아님").unwrap();
-        let error = replace_bundle(&bundle, &archive, &pending).unwrap_err();
+        let (version, file) = (SIGNED, root.path().join("broken.tar.gz"));
+        fs::write(&file, "압축 아님").unwrap();
+        let error = replace_bundle(&paths, &bundle, &Downloaded { version, file }).unwrap_err();
         assert!(
             error.starts_with("앱을 새 버전으로 바꾸지 못했습니다: "),
             "{error}"
@@ -809,23 +875,28 @@ mod tests {
             installed(&applications),
             ("old".into(), vec!["garmin-box.app".into()])
         );
-        assert!(!pending.exists()); // 앱이 예전 버전이면 설치 폴더도 그대로 둔다
+        assert_eq!(pending(&paths), None); // 앱이 예전 버전이면 설치 폴더도 그대로 둔다
     }
 
-    /// 새 실행 파일을 놓은 뒤에 맞바꾸지 못해도 앱과 설치 폴더가 예전 버전으로 맞는다
+    /// 맞바꾸지 못하면 이번에 놓은 것만 지운다. 먼저 끊긴 설치의 것까지 지우면 다음 동기화가 이어서 할 것이 없다
     #[cfg(target_os = "macos")]
     #[test]
-    fn failed_swap_leaves_nothing_to_install() {
+    fn failed_swap_removes_only_what_it_placed() {
         let _serial = crate::test_support::serial();
-        let root = tempfile::tempdir().unwrap();
+        let (root, paths) = profile();
         let (applications, build) = (root.path().join("Applications"), root.path().join("build"));
         fs::create_dir(&applications).unwrap();
-        let archive = pack(&build, root.path());
-        let pending = root.path().join("GarminBox.next");
+        let update = pack(&build, root.path());
         let missing = applications.join("garmin-box.app"); // 없는 번들과는 맞바꿀 수 없다
-        assert!(replace_bundle(&missing, &archive, &pending).is_err());
-        assert!(!pending.exists());
+        assert!(replace_bundle(&paths, &missing, &update).is_err());
+        assert_eq!(pending(&paths), None);
         assert_eq!(fs::read_dir(&applications).unwrap().count(), 0);
+        for version in [Version(9, 9, 8), SIGNED] {
+            let earlier = paths.pending_dir().join(version.to_string());
+            fs::write(&earlier, "먼저 끊긴 설치").unwrap();
+            assert!(replace_bundle(&paths, &missing, &update).is_err());
+            assert_eq!(pending(&paths), Some((version, earlier)));
+        }
     }
 
     /// 앱 옆에 있던 폴더는 이름이 비슷해도 이 실행이 만든 것이 아니다
@@ -833,16 +904,15 @@ mod tests {
     #[test]
     fn folder_already_next_to_the_app_is_kept() {
         let _serial = crate::test_support::serial();
-        let root = tempfile::tempdir().unwrap();
+        let (root, paths) = profile();
         let (applications, build) = (root.path().join("Applications"), root.path().join("build"));
         let bundle = app(&applications, "old");
         let mine = applications.join(".garmin-box-update/mine.txt");
         fs::create_dir(mine.parent().unwrap()).unwrap();
         fs::write(&mine, "내 파일").unwrap();
         drop(staging(&bundle).unwrap()); // 쓸 수 있는 위치인지 볼 때
-        let archive = pack(&build, root.path());
-        let pending = root.path().join("GarminBox.next");
-        assert_eq!(replace_bundle(&bundle, &archive, &pending), Ok(())); // 바꿀 때
+        let update = pack(&build, root.path());
+        assert_eq!(replace_bundle(&paths, &bundle, &update), Ok(())); // 바꿀 때
         assert_eq!(fs::read_to_string(&mine).unwrap(), "내 파일");
         assert_eq!(fs::read_dir(&applications).unwrap().count(), 2); // 임시 폴더는 남지 않는다
     }

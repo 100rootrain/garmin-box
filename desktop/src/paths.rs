@@ -97,14 +97,15 @@ impl Paths {
         self.state.join("update-error.txt")
     }
 
-    /// 설치된 실행 파일의 버전. 늦게 차례가 온 예전 설치가 새 버전을 되돌리지 않게 본다. Mac은 앱 번들을 바꿀 때 먼저 적는다
+    /// 설치된 실행 파일의 버전. 늦게 차례가 온 예전 설치가 새 버전을 되돌리지 않게 본다
     pub fn installed_version(&self) -> PathBuf {
         self.state.join("version.txt")
     }
 
-    /// 앱 번들을 바꾸기 직전에 놓는 새 실행 파일(Mac만). 남아 있으면 설치가 끊긴 것이라, 다음 동기화가 `exe` 자리로 옮긴다
-    pub fn pending_exe(&self) -> PathBuf {
-        self.state.join("GarminBox.next")
+    /// 앱 번들을 바꾸기 직전에 새 실행 파일을 놓는 폴더(Mac만). 파일 이름이 버전이다(`next/0.3.0`).
+    /// 남아 있으면 설치가 끊긴 것이라, 다음 동기화가 `exe` 자리로 옮긴다
+    pub fn pending_dir(&self) -> PathBuf {
+        self.state.join("next")
     }
 
     pub fn garmindb_dir(&self) -> PathBuf {

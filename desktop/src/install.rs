@@ -103,18 +103,8 @@ pub fn copy_self(paths: &Paths) -> Result<(), String> {
         })?;
     // 남기지 못해도 설치는 됐다. 늦게 차례가 온 예전 설치를 막지 못할 뿐이다
     let _ = fs::write(paths.installed_version(), env!("CARGO_PKG_VERSION"));
-    let _ = fs::remove_file(paths.pending_exe()); // 남기면 다음 동기화가 방금 설치한 것을 덮는다
+    let _ = fs::remove_dir_all(paths.pending_dir()); // 남기면 다음 동기화가 방금 설치한 것을 덮는다
     Ok(())
-}
-
-/// 업데이트가 앱 번들만 바꾸고 끊겼으면, 그때 놓아 둔 새 실행 파일을 제자리로 옮긴다. 옮겼으면 true.
-#[cfg(target_os = "macos")]
-pub fn place_pending(paths: &Paths) -> bool {
-    let placed = fs::rename(paths.pending_exe(), paths.exe()).is_ok();
-    if placed {
-        let _ = fs::remove_file(paths.update_error()); // 끊긴 설치가 남긴 까닭은 옛것이다
-    }
-    placed
 }
 
 pub fn deploy(paths: &Paths) -> Result<(), String> {
@@ -341,12 +331,12 @@ pub(crate) mod tests {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::under(root.path(), &root.path().join("state"));
         let (bytes, sha) = archive();
-        fs::create_dir_all(paths.state()).unwrap();
-        fs::write(paths.pending_exe(), "먼저 끊긴 업데이트").unwrap();
+        fs::create_dir_all(paths.pending_dir()).unwrap();
+        fs::write(paths.pending_dir().join("99.0.0"), "먼저 끊긴 업데이트").unwrap();
         deploy_with(&paths, Some((&bytes, &sha))).unwrap();
         assert!(is_current(&paths.runtime(), &sha));
         assert!(paths.exe().is_file());
-        assert!(!paths.pending_exe().exists()); // 남기면 다음 동기화가 방금 설치한 것을 덮는다
+        assert!(!paths.pending_dir().exists()); // 남기면 다음 동기화가 방금 설치한 것을 덮는다
         assert_eq!(
             fs::read_to_string(paths.installed_version()).unwrap(),
             env!("CARGO_PKG_VERSION")
