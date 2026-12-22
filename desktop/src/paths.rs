@@ -102,8 +102,8 @@ impl Paths {
         self.state.join("version.txt")
     }
 
-    /// 앱 번들을 바꾸기 직전에 새 실행 파일을 놓는 폴더(Mac만). 파일 이름이 버전이다(`next/0.3.0`).
-    /// 남아 있으면 설치가 끊긴 것이라, 다음 동기화가 `exe` 자리로 옮긴다
+    /// 업데이트로 바꾼 앱을 가리키는 링크를 두는 폴더(Mac만, `update::leave_link`).
+    /// 앱이 설치된 것보다 새 버전이면 설치가 끊긴 것이라, 다음 동기화가 앱의 실행 파일을 설치한다
     pub fn pending_dir(&self) -> PathBuf {
         self.state.join("next")
     }

@@ -91,20 +91,24 @@ pub fn copy_self(paths: &Paths) -> Result<(), String> {
     if is_installed(paths) {
         return Ok(());
     }
-    let target = paths.exe();
     let running = std::env::current_exe().map_err(|error| error.to_string())?;
+    place(paths, &running)?;
+    // 남기지 못해도 설치는 됐다. 늦게 차례가 온 예전 설치를 막지 못할 뿐이다
+    let _ = fs::write(paths.installed_version(), env!("CARGO_PKG_VERSION"));
+    Ok(())
+}
+
+/// `program`을 예약이 실행하는 고정 위치에 놓는다. 다 쓴 뒤 이름을 바꾼다: 쓰다 끊긴 파일을 예약이 실행하지 않게
+pub fn place(paths: &Paths, program: &Path) -> Result<(), String> {
+    let target = paths.exe();
     let next = sibling(&target, "new");
     fs::create_dir_all(paths.state())
-        .and_then(|()| fs::copy(&running, &next))
+        .and_then(|()| fs::copy(program, &next))
         .and_then(|_| fs::rename(&next, &target))
         .map_err(|error| {
             let _ = fs::remove_file(&next);
             format!("설치된 garmin-box가 열려 있어 바꾸지 못했습니다. 열린 창을 닫고 다시 실행하세요. ({error})")
-        })?;
-    // 남기지 못해도 설치는 됐다. 늦게 차례가 온 예전 설치를 막지 못할 뿐이다
-    let _ = fs::write(paths.installed_version(), env!("CARGO_PKG_VERSION"));
-    let _ = fs::remove_dir_all(paths.pending_dir()); // 남기면 다음 동기화가 방금 설치한 것을 덮는다
-    Ok(())
+        })
 }
 
 pub fn deploy(paths: &Paths) -> Result<(), String> {
@@ -331,12 +335,13 @@ pub(crate) mod tests {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::under(root.path(), &root.path().join("state"));
         let (bytes, sha) = archive();
+        let link = paths.pending_dir().join("99.0.0-1");
         fs::create_dir_all(paths.pending_dir()).unwrap();
-        fs::write(paths.pending_dir().join("99.0.0"), "먼저 끊긴 업데이트").unwrap();
+        fs::write(&link, "").unwrap();
         deploy_with(&paths, Some((&bytes, &sha))).unwrap();
         assert!(is_current(&paths.runtime(), &sha));
         assert!(paths.exe().is_file());
-        assert!(!paths.pending_dir().exists()); // 남기면 다음 동기화가 방금 설치한 것을 덮는다
+        assert!(link.exists()); // 설치하는 동안 닫힌 창이 막 남긴 것일 수 있다
         assert_eq!(
             fs::read_to_string(paths.installed_version()).unwrap(),
             env!("CARGO_PKG_VERSION")

@@ -597,6 +597,38 @@ fn registration_is_reread_after_deploy(cx: &mut TestAppContext) {
     }
 }
 
+/// 마지막으로 연 앱의 버전이 남는다. 전에 업데이트한 앱의 링크를 두면 다음 동기화가 그 앱의 버전으로 되돌린다.
+/// 준비를 미뤘거나 못 했으면 그 링크로 이어서 설치해야 하므로 지우지 않는다
+#[gpui_kit::test]
+fn opened_app_replaces_earlier_update_once_deployed(cx: &mut TestAppContext) {
+    let _serial = serial();
+    for (deferred, error) in [(false, None), (true, None), (false, Some("디스크"))] {
+        let env = env_with(
+            json!({}),
+            FakeMachine {
+                deploy_error: error.map(Into::into),
+                ..Default::default()
+            },
+        );
+        saved(&env);
+        fs::create_dir_all(env.paths.pending_dir()).unwrap();
+        let held = deferred.then(|| {
+            AppLock::try_acquire(&env.paths, LockName::Work)
+                .unwrap()
+                .unwrap()
+        });
+        let handle = open(cx, &env);
+        if deferred {
+            assert!(env.paths.pending_dir().exists());
+            drop(held);
+            click(cx, handle, "check");
+        }
+        wait_idle(cx, handle);
+        let kept = env.paths.pending_dir().exists();
+        assert_eq!(kept, error.is_some(), "deferred={deferred}");
+    }
+}
+
 /// 이전 동기화가 잠금을 잡아 파일 준비를 미룬 동안에는 새 실행 파일이 없다. 그때 등록을 누르면 예약을 건드리지 않고,
 /// 잠금이 풀린 뒤 누르면 준비부터 하고 등록한다
 #[gpui_kit::test]

@@ -370,7 +370,7 @@ impl SetupWindow {
         let (paths, machine) = (self.paths.clone(), self.machine.clone());
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
-                .background_spawn(async move { machine.deploy(&paths) })
+                .background_spawn(async move { deploy_opened(&*machine, &paths) })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 drop(held);
@@ -589,7 +589,7 @@ impl SetupWindow {
             };
             let prepared = (|| {
                 if deploy {
-                    machine.deploy(&paths)?;
+                    deploy_opened(&*machine, &paths)?;
                     send(Message::Deployed);
                 }
                 prepare(&paths)?;
@@ -1051,6 +1051,14 @@ impl SetupWindow {
             text(&github["login"])
         ))
     }
+}
+
+/// 연 앱을 설치한다. 마지막으로 연 앱의 버전이 남아야 하므로, 다음 동기화가 전에 업데이트한 앱을 이어받지 않게 링크를 지운다.
+/// `--install`은 지우지 않는다: 그때 닫히는 창이 막 남긴 것일 수 있다. 창은 하나만 열리고, 준비하는 동안에는 업데이트를 시작하지 않는다
+fn deploy_opened(machine: &dyn Machine, paths: &Paths) -> Result<(), String> {
+    machine.deploy(paths)?;
+    let _ = fs::remove_dir_all(paths.pending_dir());
+    Ok(())
 }
 
 fn value(input: &Entity<InputState>, cx: &gpui_kit::App) -> String {
