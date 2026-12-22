@@ -74,6 +74,15 @@ pub fn run_app(paths: Paths) -> Result<(), String> {
                 return cx.quit();
             };
             let view = view.downgrade();
+            // Dock의 '종료'는 창 닫기도 ⌘Q도 거치지 않는다. Windows에서는 PC를 끌 때도 불려 설치를 시작하면 안 되므로 Mac만 단다
+            if cx.platform_info().is_mac() {
+                let view = view.clone();
+                cx.on_app_quit(move |cx| {
+                    view.update(cx, |this, _| this.close_requested()).ok(); // 이미 닫혔으면 할 일이 없다
+                    async {}
+                })
+                .detach();
+            }
             // ⌘Q도 창 닫기와 같다: 작업 중이면 취소하고 끝난 뒤 닫는다(마지막 창이 닫히면 앱이 끝난다)
             cx.on_action(move |_: &Quit, cx| {
                 let close_now = view

@@ -3,12 +3,17 @@ use chrono::NaiveTime;
 
 use crate::paths::Paths;
 use crate::schedule::{Registration, ScheduleOutcome};
+use crate::update::{self, Downloaded};
 
 pub trait Machine: Send + Sync + 'static {
     fn deploy(&self, paths: &Paths) -> Result<(), String>;
     fn register(&self, paths: &Paths, at: NaiveTime) -> Result<ScheduleOutcome, String>;
     fn unregister(&self, paths: &Paths) -> Result<(), String>;
     fn registration(&self, paths: &Paths) -> Registration;
+    /// 새 버전이 있으면 받아 둔다. 막히는 함수다
+    fn fetch_update(&self, paths: &Paths) -> Result<Option<Downloaded>, String>;
+    /// 창이 닫힌 뒤 설치되게 한다
+    fn install_update(&self, paths: &Paths, update: &Downloaded);
 }
 
 pub struct RealMachine;
@@ -28,5 +33,13 @@ impl Machine for RealMachine {
 
     fn registration(&self, paths: &Paths) -> Registration {
         crate::schedule::registration(paths)
+    }
+
+    fn fetch_update(&self, paths: &Paths) -> Result<Option<Downloaded>, String> {
+        update::check(paths)
+    }
+
+    fn install_update(&self, paths: &Paths, update: &Downloaded) {
+        update::start_install(paths, update)
     }
 }

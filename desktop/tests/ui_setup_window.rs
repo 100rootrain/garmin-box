@@ -11,6 +11,7 @@ use garmin_box::paths::Paths;
 use garmin_box::schedule::{Registration, ScheduleOutcome};
 use garmin_box::ui::machine::Machine;
 use garmin_box::ui::setup_window::SetupWindow;
+use garmin_box::update::{Downloaded, Version};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, TestAppContext, VisualTestContext, Window,
@@ -37,6 +38,8 @@ struct FakeMachine {
     registered: Mutex<Registration>,
     /// 등록 거절 문구(예전 수동 작업이 켜져 있음 등). 거절하면 예약은 그대로다
     refuse: Option<String>,
+    /// 새 버전 확인 결과
+    update: Option<Result<Downloaded, String>>,
 }
 
 impl FakeMachine {
@@ -83,6 +86,15 @@ impl Machine for FakeMachine {
 
     fn registration(&self, _: &Paths) -> Registration {
         *self.registered.lock().unwrap()
+    }
+
+    fn fetch_update(&self, _: &Paths) -> Result<Option<Downloaded>, String> {
+        self.update.clone().transpose()
+    }
+
+    fn install_update(&self, _: &Paths, update: &Downloaded) {
+        let call = format!("install {}", update.version);
+        self.calls.lock().unwrap().push(call);
     }
 }
 
@@ -663,6 +675,17 @@ fn request_close(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
     closed
 }
 
+/// 작업이 끝나 창이 모두 닫힐 때까지 기다린다
+fn wait_closed(cx: &mut TestAppContext) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while !cx.update(|cx| cx.windows()).is_empty() {
+        assert!(Instant::now() < until, "작업을 끝내고 창을 닫지 않았다");
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[gpui_kit::test]
 fn mfa_dialog_sends_code(cx: &mut TestAppContext) {
     let _serial = serial();
@@ -839,13 +862,7 @@ fn closing_while_busy_cancels_then_closes(cx: &mut TestAppContext) {
     click(cx, handle, "sync");
     wait_mfa(cx, handle);
     assert!(!request_close(cx, handle), "작업 중에는 바로 닫지 않는다");
-    let until = Instant::now() + Duration::from_secs(20);
-    while !cx.update(|cx| cx.windows()).is_empty() {
-        assert!(Instant::now() < until, "작업을 끝내고 창을 닫지 않았다");
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_closed(cx);
     assert_eq!(read_status(&env.paths).unwrap()["message"], "취소했습니다.");
 }
 
@@ -921,4 +938,82 @@ fn second_window_is_refused_even_when_folder_check_fails() {
         garmin_box::ui::window_lock(&paths).err().as_deref(),
         Some("garmin-box 설정 창이 이미 열려 있습니다.")
     );
+}
+
+fn updating_machine() -> FakeMachine {
+    FakeMachine {
+        update: Some(Ok(Downloaded {
+            version: Version(9, 9, 9),
+            file: "받은 파일".into(),
+        })),
+        ..Default::default()
+    }
+}
+
+#[gpui_kit::test]
+fn downloaded_update_is_announced_and_installed_on_close(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let env = env_with(json!({}), updating_machine());
+    let handle = open(cx, &env);
+    assert_eq!(
+        label(cx, handle, "update"),
+        "새 버전(9.9.9)을 받았습니다. 창을 닫으면 설치됩니다."
+    );
+    assert_eq!(env.machine.calls(), ["deploy"]); // 창이 열려 있는 동안에는 설치하지 않는다
+    assert!(request_close(cx, handle));
+    assert_eq!(env.machine.calls(), ["deploy", "install 9.9.9"]);
+}
+
+/// 작업 중에 닫으면 취소하고 끝난 뒤 닫힌다. 설치도 그때 한 번만 시작한다
+#[gpui_kit::test]
+fn closing_during_work_installs_after_it_ends(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let env = env_with(json!({"sync": "mfa-hang"}), updating_machine());
+    saved(&env);
+    let handle = open(cx, &env);
+    click(cx, handle, "sync");
+    wait_mfa(cx, handle);
+    assert!(!request_close(cx, handle));
+    assert_eq!(env.machine.calls(), ["deploy"]);
+    wait_closed(cx);
+    assert_eq!(env.machine.calls(), ["deploy", "install 9.9.9"]);
+}
+
+#[gpui_kit::test]
+fn update_failure_only_reaches_progress(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let env = env_with(
+        json!({}),
+        FakeMachine {
+            update: Some(Err("서명이 맞지 않습니다".into())),
+            ..Default::default()
+        },
+    );
+    let handle = open(cx, &env);
+    let progress = label(cx, handle, "progress");
+    assert!(
+        progress.contains("업데이트하지 못했습니다: 서명이 맞지 않습니다"),
+        "{progress}"
+    );
+    ui(cx, handle, |window, _| {
+        assert!(window.try_find("status").is_none());
+        assert!(window.try_find("update").is_none());
+    });
+    assert!(request_close(cx, handle));
+    assert_eq!(env.machine.calls(), ["deploy"]);
+}
+
+/// 설치는 창이 닫힌 뒤에 한다. 그때 실패한 까닭은 다음에 연 창이 알린다
+#[gpui_kit::test]
+fn failed_install_is_reported_next_time(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let env = env(json!({}));
+    fs::write(env.paths.update_error(), "디스크가 가득 찼습니다").unwrap();
+    let handle = open(cx, &env);
+    let progress = label(cx, handle, "progress");
+    assert!(
+        progress.contains("지난번 업데이트를 설치하지 못했습니다: 디스크가 가득 찼습니다"),
+        "{progress}"
+    );
+    assert!(!env.paths.update_error().exists());
 }
