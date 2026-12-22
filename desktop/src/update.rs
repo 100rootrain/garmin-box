@@ -350,45 +350,40 @@ fn replaceable_bundle() -> Result<PathBuf, String> {
     exe.ancestors()
         .nth(3)
         .filter(|bundle| bundle.extension().is_some_and(|extension| extension == "app"))
-        .filter(|bundle| {
-            let probe = staging(bundle);
-            let _ = fs::remove_dir_all(&probe);
-            fs::create_dir(&probe).and_then(|()| fs::remove_dir(&probe)).is_ok()
-        })
+        .filter(|bundle| staging(bundle).is_ok())
         .map(Path::to_path_buf)
         .ok_or("이 위치의 앱은 바꿀 수 없습니다. garmin-box를 응용 프로그램 폴더로 옮긴 뒤 다시 여세요.".into())
 }
 
-/// 번들 옆의 숨은 폴더. 맞바꾸기는 같은 볼륨 안에서만 된다
+/// 번들 옆에 실행마다 다른 이름으로 만드는 숨은 폴더. 값을 버리면 지워진다. 맞바꾸기는 같은 볼륨 안에서만 된다
 #[cfg(target_os = "macos")]
-fn staging(bundle: &Path) -> PathBuf {
-    bundle.with_file_name(".garmin-box-update")
+fn staging(bundle: &Path) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(".garmin-box-update-")
+        .tempdir_in(bundle.parent().unwrap_or(bundle))
 }
 
 /// 압축 속의 새 번들과 지금 번들을 한 번에 맞바꾼다. 실패하면 지금 번들이 그대로 남는다.
 /// 두 번에 나눠 옮기면 그 사이에 끝났을 때 앱이 없어진다. 실행 중인 앱은 옮겨져도 끝까지 돈다.
 #[cfg(target_os = "macos")]
 fn replace_bundle(bundle: &Path, archive: &Path) -> Result<(), String> {
-    let staging = staging(bundle);
-    let _ = fs::remove_dir_all(&staging);
-    let result = fs::create_dir(&staging)
+    let result = staging(bundle)
         .map_err(|error| error.to_string())
-        .and_then(|()| {
+        .and_then(|staging| {
             // -p: 이 앱의 umask(077)가 번들 권한에 묻으면 같은 Mac의 다른 사용자가 앱을 열지 못한다
             let unpacked = Command::new("/usr/bin/tar")
                 .arg("-xzpf")
                 .arg(archive)
                 .arg("-C")
-                .arg(&staging)
+                .arg(staging.path())
                 .output()
                 .map_err(|error| error.to_string())?;
-            let new = staging.join("garmin-box.app");
+            let new = staging.path().join("garmin-box.app");
             if !unpacked.status.success() || !new.join("Contents/MacOS/GarminBox").is_file() {
                 return Err(String::from_utf8_lossy(&unpacked.stderr).trim().to_string());
             }
             swap(&new, bundle).map_err(|error| error.to_string())
-        });
-    let _ = fs::remove_dir_all(&staging); // 바꿨으면 예전 번들, 아니면 새 번들이 들어 있다
+        }); // 여기서 임시 폴더를 지운다. 바꿨으면 예전 번들, 아니면 새 번들이 들어 있다
     result.map_err(|error| format!("앱을 새 버전으로 바꾸지 못했습니다: {error}"))
 }
 
@@ -730,6 +725,19 @@ mod tests {
         bundle
     }
 
+    /// 릴리스처럼 묶은 새 버전. 실행 파일 내용은 `new`다
+    #[cfg(target_os = "macos")]
+    fn pack(build: &Path, to: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let new = app(build, "new");
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o755)).unwrap();
+        let archive = to.join("new.tar.gz");
+        let mut tar = Command::new("/usr/bin/tar");
+        tar.arg("-czf").arg(&archive).arg("-C").arg(build);
+        assert!(tar.arg("garmin-box.app").status().unwrap().success());
+        archive
+    }
+
     #[cfg(target_os = "macos")]
     fn installed(folder: &Path) -> (String, Vec<std::ffi::OsString>) {
         let exe = folder.join("garmin-box.app/Contents/MacOS/GarminBox");
@@ -747,12 +755,7 @@ mod tests {
         let (applications, build) = (root.path().join("Applications"), root.path().join("build"));
         let bundle = app(&applications, "old");
         fs::write(bundle.join("Contents/removed-in-new"), "").unwrap();
-        let new = app(&build, "new");
-        fs::set_permissions(&new, fs::Permissions::from_mode(0o755)).unwrap();
-        let archive = root.path().join("new.tar.gz");
-        let mut tar = Command::new("/usr/bin/tar");
-        tar.arg("-czf").arg(&archive).arg("-C").arg(&build);
-        assert!(tar.arg("garmin-box.app").status().unwrap().success());
+        let archive = pack(&build, root.path());
         let before = unsafe { libc::umask(0o077) }; // main과 같게
         let result = replace_bundle(&bundle, &archive);
         unsafe { libc::umask(before) };
@@ -786,5 +789,23 @@ mod tests {
             installed(&applications),
             ("old".into(), vec!["garmin-box.app".into()])
         );
+    }
+
+    /// 앱 옆에 있던 폴더는 이름이 비슷해도 이 실행이 만든 것이 아니다
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn folder_already_next_to_the_app_is_kept() {
+        let _serial = crate::test_support::serial();
+        let root = tempfile::tempdir().unwrap();
+        let (applications, build) = (root.path().join("Applications"), root.path().join("build"));
+        let bundle = app(&applications, "old");
+        let mine = applications.join(".garmin-box-update/mine.txt");
+        fs::create_dir(mine.parent().unwrap()).unwrap();
+        fs::write(&mine, "내 파일").unwrap();
+        drop(staging(&bundle).unwrap()); // 쓸 수 있는 위치인지 볼 때
+        let archive = pack(&build, root.path());
+        assert_eq!(replace_bundle(&bundle, &archive), Ok(())); // 바꿀 때
+        assert_eq!(fs::read_to_string(&mine).unwrap(), "내 파일");
+        assert_eq!(fs::read_dir(&applications).unwrap().count(), 2); // 임시 폴더는 남지 않는다
     }
 }

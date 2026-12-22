@@ -31,6 +31,10 @@ ureq = { version = "3.5.2", default-features = false, features = ["native-tls-no
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
+# 앱 번들을 바꿀 때 쓰는 임시 폴더. Mac 의존 트리(native-tls)에 이미 있는 버전
+[target.'cfg(target_os = "macos")'.dependencies]
+tempfile = "3.27.0"
+
 # Windows: 뮤텍스·Job·ACL·작업 스케줄러(COM)·바로가기·메시지 창. gpui-kit 의존 트리에 이미 있는 버전
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [
