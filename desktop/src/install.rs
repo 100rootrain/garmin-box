@@ -57,6 +57,14 @@ pub fn extract_runtime(
     result.map_err(|error: io::Error| format!("Python 번들을 풀지 못했습니다: {error}"))
 }
 
+/// 런타임이 이 묶음과 다를 때만 다시 푼다.
+pub fn ensure_runtime(paths: &Paths, (archive, sha256): (&[u8], &str)) -> Result<(), String> {
+    if is_current(&paths.runtime(), sha256) {
+        return Ok(());
+    }
+    extract_runtime(archive, sha256, &paths.runtime())
+}
+
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{suffix}"));
@@ -70,15 +78,21 @@ fn remove_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+/// 지금 도는 프로그램이 예약이 실행하는 고정 위치의 실행 파일인지
+pub fn is_installed(paths: &Paths) -> bool {
+    let running = std::env::current_exe().and_then(fs::canonicalize);
+    running.is_ok_and(|running| {
+        fs::canonicalize(paths.exe()).is_ok_and(|installed| installed == running)
+    })
+}
+
 /// 내려받은 곳(다운로드 폴더, dmg)에서 열어도 예약이 깨지지 않게 실행 파일을 고정 위치에 복사한다.
 pub fn copy_self(paths: &Paths) -> Result<(), String> {
-    let target = paths.exe();
-    let running = std::env::current_exe()
-        .and_then(fs::canonicalize)
-        .map_err(|error| error.to_string())?;
-    if fs::canonicalize(&target).is_ok_and(|installed| installed == running) {
+    if is_installed(paths) {
         return Ok(());
     }
+    let target = paths.exe();
+    let running = std::env::current_exe().map_err(|error| error.to_string())?;
     let next = sibling(&target, "new");
     fs::create_dir_all(paths.state())
         .and_then(|()| fs::copy(&running, &next))
@@ -140,27 +154,25 @@ fn create_shortcut(paths: &Paths) -> Result<(), String> {
 }
 
 pub fn deploy_with(paths: &Paths, payload: Option<(&[u8], &str)>) -> Result<(), String> {
-    let (archive, sha256) = payload.ok_or(
+    let payload = payload.ok_or(
         "이 빌드에는 Python 번들이 없습니다. build/release.ps1로 만든 실행 파일을 쓰세요.",
     )?;
     // 실행 파일을 먼저 바꾼다: 열려 있어 못 바꾸면 런타임도 그대로 두어 예전 버전끼리 맞는다. 반대로 런타임에서
-    // 멈추면 새 실행 파일이 다음에 열릴 때 이어서 푼다
+    // 멈추면 새 실행 파일이 다음 동기화나 다음에 열릴 때 이어서 푼다
     copy_self(paths)?;
-    if !is_current(&paths.runtime(), sha256) {
-        extract_runtime(archive, sha256, &paths.runtime())?;
-    }
+    ensure_runtime(paths, payload)?;
     #[cfg(target_os = "macos")]
     crate::schedule::mac::migrate_legacy(paths)?;
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
 
     /// python/bin/python3.13(실행 권한), python/bin/python3 → python3.13 링크(unix만), app/run_batch.py
-    fn archive() -> (Vec<u8>, String) {
+    pub(crate) fn archive() -> (Vec<u8>, String) {
         let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
             flate2::Compression::fast(),

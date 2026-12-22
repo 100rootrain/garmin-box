@@ -8,7 +8,8 @@ use chrono::{DateTime, Local, NaiveDateTime, NaiveTime};
 use serde_json::Value;
 
 use crate::app_lock::{AppLock, LockName};
-use crate::config_files::{load_settings, read_status};
+use crate::config_files::{load_settings, read_status, write_failure_status};
+use crate::install;
 use crate::paths::Paths;
 use crate::runner::{Launch, Mode, RunOptions, run_recorded};
 use crate::schedule::parse_time;
@@ -30,9 +31,12 @@ fn stop_on_signals() {
 pub fn sync_command(paths: &Paths, scheduled: bool) -> i32 {
     #[cfg(unix)]
     stop_on_signals();
+    // 받은 폴더의 예전 실행 파일로 돌리면 설치된 런타임을 예전 것으로 되돌리게 되므로, 설치된 실행 파일만 맞춘다
+    let payload = install::payload().filter(|_| install::is_installed(paths));
     sync_with(
         paths,
         &Launch::installed(paths),
+        payload,
         scheduled,
         &mut || {
             wait_for_network(
@@ -62,6 +66,7 @@ fn show(message: &str) {
 pub(crate) fn sync_with(
     paths: &Paths,
     launch: &Launch,
+    payload: Option<(&[u8], &str)>,
     scheduled: bool,
     wait_network: &mut dyn FnMut(),
     show: &mut dyn FnMut(&str),
@@ -109,15 +114,24 @@ pub(crate) fn sync_with(
         ..RunOptions::new(Mode::Sync)
     };
     let (_, no_codes) = mpsc::channel();
-    let code = match run_recorded(
-        paths,
-        launch,
-        held.inheritable(),
-        &options,
-        &mut |_| {},
-        &no_codes,
-        &STOP,
-    ) {
+    // 업데이트가 실행 파일만 바꾸고 끊겼으면(창을 닫자마자 PC를 끔) 예전 코드로 돌지 않게 런타임부터 맞춘다
+    let ready = payload.map_or(Ok(()), |payload| {
+        install::ensure_runtime(paths, payload).inspect_err(|error| {
+            let why = format!("시작하지 못했습니다: {error}");
+            let _ = write_failure_status(paths, options.mode.as_str(), &why);
+        })
+    });
+    let code = match ready.and_then(|()| {
+        run_recorded(
+            paths,
+            launch,
+            held.inheritable(),
+            &options,
+            &mut |_| {},
+            &no_codes,
+            &STOP,
+        )
+    }) {
         Ok(result) => result.exit_code,
         Err(_) => 1, // 문구는 status.json에 남았다
     };
@@ -350,6 +364,7 @@ mod tests {
         let code = sync_with(
             &p.paths,
             &p.launch,
+            None,
             true,
             &mut || panic!("Windows 예약은 네트워크를 기다리지 않는다"),
             &mut |_| panic!("예약 실행은 알리지 않는다"),
@@ -367,6 +382,7 @@ mod tests {
         let code = sync_with(
             &p.paths,
             &p.launch,
+            None,
             true,
             &mut || waited.set(true),
             &mut |_| panic!("예약 실행은 알리지 않는다"),
@@ -388,6 +404,7 @@ mod tests {
         let code = sync_with(
             &p.paths,
             &p.launch,
+            None,
             true,
             &mut || panic!("기다리지 않는다"),
             &mut |_| {},
@@ -412,6 +429,7 @@ mod tests {
             let code = sync_with(
                 &p.paths,
                 &p.launch,
+                None,
                 true,
                 &mut || write_status(&p.paths.status(), manual.clone()),
                 &mut |_| {},
@@ -432,6 +450,7 @@ mod tests {
         let code = sync_with(
             &p.paths,
             &p.launch,
+            None,
             true,
             &mut || {
                 // 연결 확인이 실패하는 순간 신호가 오면 다음 간격(실제로는 5초)을 채우지 않는다
@@ -468,6 +487,7 @@ mod tests {
         let code = sync_with(
             &p.paths,
             &p.launch,
+            None,
             false,
             &mut || panic!("수동은 네트워크를 기다리지 않는다"),
             &mut |m| shown.push(m.to_string()),
@@ -475,6 +495,52 @@ mod tests {
         assert_eq!(code, 4);
         assert_eq!(ran(&p).unwrap(), "--await-start sync --no-prompt");
         assert_eq!(shown, ["동기화 결과 문구"]);
+    }
+
+    /// 창을 닫자마자 PC를 끄면 실행 파일만 새것이 된다. 창을 다시 열지 않아도 동기화가 런타임을 맞춘 뒤 새 코드로 돈다
+    #[test]
+    fn sync_finishes_interrupted_install_before_running() {
+        let _serial = crate::test_support::serial();
+        let mut p = profile(&minute_ago(), 3);
+        let installed = p.paths.run_batch();
+        fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs::copy(&p.launch.script, &installed).unwrap(); // 예전 코드는 3으로 끝난다
+        p.launch.script = installed;
+        let (bytes, sha) = install::tests::archive(); // 새 코드는 0으로 끝난다
+        let code = sync_with(
+            &p.paths,
+            &p.launch,
+            Some((&bytes, &sha)),
+            true,
+            &mut || {},
+            &mut |_| panic!("예약 실행은 알리지 않는다"),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(ran(&p), None);
+        assert!(install::is_current(&p.paths.runtime(), &sha));
+    }
+
+    #[test]
+    fn sync_reports_runtime_it_cannot_update_instead_of_running_old_code() {
+        let _serial = crate::test_support::serial();
+        let p = profile(&minute_ago(), 0);
+        let mut shown = Vec::new();
+        let code = sync_with(
+            &p.paths,
+            &p.launch,
+            Some((b"broken", "another-sha")),
+            false,
+            &mut || {},
+            &mut |m| shown.push(m.to_string()),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(ran(&p), None);
+        assert_eq!(
+            shown,
+            [
+                "시작하지 못했습니다: Python 번들 무결성 확인에 실패했습니다. 프로그램을 다시 내려받으세요."
+            ]
+        );
     }
 
     #[test]
@@ -487,7 +553,7 @@ mod tests {
                 .unwrap();
         let mut shown = Vec::new();
         assert_eq!(
-            sync_with(&p.paths, &p.launch, false, &mut || {}, &mut |m| shown
+            sync_with(&p.paths, &p.launch, None, false, &mut || {}, &mut |m| shown
                 .push(m.to_string())),
             1
         );
