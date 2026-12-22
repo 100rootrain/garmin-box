@@ -1,0 +1,2 @@
+# 서명한 바이트 그대로여야 하는 테스트 파일: Windows의 core.autocrlf가 줄바꿈을 바꾸면 서명이 맞지 않는다
+desktop/tests/fixtures/update/payload.bin -text
