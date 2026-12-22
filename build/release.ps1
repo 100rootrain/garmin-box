@@ -116,10 +116,12 @@ New-Item -ItemType Directory $dist | Out-Null
 $targetDir = $env:CARGO_TARGET_DIR
 Push-Location $desktop
 try {
-    # 배포 파일을 찾는 곳에 빌드하게 고정한다. 다른 설정 때문에 그래도 다른 곳에 빌드되면, 이전 빌드를 배포하지 않고 멈추게 먼저 지운다
+    # 배포 파일을 찾는 곳에 빌드하게 고정한다. 다른 설정 때문에 그래도 다른 곳에 빌드되면, 이전 빌드를 배포하지 않고 멈추게 먼저 지운다.
+    # 지우지 못하면 여기서 멈춘다
     $env:CARGO_TARGET_DIR = Join-Path $desktop 'target'
     'GarminBox', 'GarminBox.exe', 'garmin-box.app', '*.dmg' | ForEach-Object {
-        Remove-Item (Join-Path $desktop 'target/release' $_) -Recurse -Force -ErrorAction SilentlyContinue
+        $old = Join-Path $desktop 'target/release' $_
+        if (Test-Path $old) { Remove-Item -Recurse -Force $old }
     }
     $env:GARMIN_BOX_TEST_PYTHON = $py
     cargo test --locked
