@@ -100,7 +100,10 @@ pub fn copy_self(paths: &Paths) -> Result<(), String> {
         .map_err(|error| {
             let _ = fs::remove_file(&next);
             format!("설치된 garmin-box가 열려 있어 바꾸지 못했습니다. 열린 창을 닫고 다시 실행하세요. ({error})")
-        })
+        })?;
+    // 남기지 못해도 설치는 됐다. 늦게 차례가 온 예전 설치를 막지 못할 뿐이다
+    let _ = fs::write(paths.installed_version(), env!("CARGO_PKG_VERSION"));
+    Ok(())
 }
 
 pub fn deploy(paths: &Paths) -> Result<(), String> {
@@ -330,5 +333,9 @@ pub(crate) mod tests {
         deploy_with(&paths, Some((&bytes, &sha))).unwrap();
         assert!(is_current(&paths.runtime(), &sha));
         assert!(paths.exe().is_file());
+        assert_eq!(
+            fs::read_to_string(paths.installed_version()).unwrap(),
+            env!("CARGO_PKG_VERSION")
+        );
     }
 }

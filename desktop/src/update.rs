@@ -229,6 +229,10 @@ fn write_whole(dir: &Path, file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::rename(&partial, file)
 }
 
+fn current() -> Version {
+    Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo.toml의 버전")
+}
+
 /// 이 앱의 새 버전을 받아 둔다. 개발(debug) 빌드는 묻지 않는다.
 pub fn check(paths: &Paths) -> Result<Option<Downloaded>, String> {
     if cfg!(debug_assertions) {
@@ -237,7 +241,7 @@ pub fn check(paths: &Paths) -> Result<Option<Downloaded>, String> {
     let source = Source {
         latest_url: LATEST_URL.into(),
         public_key: PUBLIC_KEY.into(),
-        current: Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo.toml의 버전"),
+        current: current(),
         dir: paths.update_dir(),
         target: if cfg!(windows) { &WINDOWS } else { &MAC },
     };
@@ -292,7 +296,7 @@ pub fn install_command(paths: &Paths) -> Result<(), String> {
 }
 
 /// 설정 창이 닫히고 작업 잠금이 풀리면 `deploy`를 부른다. 막 닫힌 실행 파일이 잠겨 있을 수 있어 실패하면 `pause`를 두고 다시 한다.
-/// `max_wait`가 지나도 바쁘면 그만둔다: 다음에 창을 열면 다시 설치된다.
+/// 기다리는 동안 더 새 버전이 설치됐으면 되돌리지 않는다. `max_wait`가 지나도 바쁘면 그만둔다: 다음에 창을 열면 다시 설치된다.
 fn install_when_idle(
     paths: &Paths,
     deploy: &mut dyn FnMut() -> Result<(), String>,
@@ -301,21 +305,30 @@ fn install_when_idle(
 ) -> Result<(), String> {
     let until = Instant::now() + max_wait;
     let acquire = |name| AppLock::try_acquire(paths, name).map_err(|error| error.to_string());
+    let installed = || Version::parse(&fs::read_to_string(paths.installed_version()).ok()?);
     let mut failures = 0;
     while Instant::now() < until {
         // 창 잠금은 닫혔는지만 보고 바로 놓는다: 쥐고 있으면 설치하는 동안 연 새 창이 뜨지 않는다
         if acquire(LockName::Window)?.is_some()
             && let Some(_work) = acquire(LockName::Work)?
         {
-            match deploy() {
+            // 같은 버전이면 다시 한다: 앞선 설치가 런타임에서 끊겼을 수 있다
+            let newer = installed() > Some(current());
+            match if newer { Ok(()) } else { deploy() } {
                 Err(error) if failures == 10 => return Err(error),
                 Err(_) => failures += 1,
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    let _ = fs::remove_file(paths.update_error()); // 먼저 그만둔 설치가 남긴 까닭은 옛것이다
+                    return Ok(());
+                }
             }
         }
         std::thread::sleep(pause);
     }
-    Ok(())
+    if installed() >= Some(current()) {
+        return Ok(()); // 같이 기다리던 다른 설치가 끝냈다
+    }
+    Err("설정 창이 열려 있거나 동기화가 끝나지 않아 기다리다 그만두었습니다".into())
 }
 
 fn record_error(paths: &Paths, error: &str) {
@@ -654,13 +667,49 @@ mod tests {
     }
 
     #[test]
-    fn install_gives_up_quietly_while_still_busy() {
+    fn install_that_gives_up_waiting_says_why() {
         let _serial = crate::test_support::serial();
         let (_root, paths) = profile();
         let _sync = AppLock::try_acquire(&paths, LockName::Work).unwrap();
         let mut deploy = || panic!("동기화 중에는 바꾸지 않는다");
         let wait = Duration::from_millis(50);
+        let error = install_when_idle(&paths, &mut deploy, wait, TICK).unwrap_err();
+        assert!(error.contains("동기화가 끝나지 않아"), "{error}");
+        // 같이 기다리던 다른 설치가 끝냈으면 실패가 아니다
+        fs::write(paths.installed_version(), env!("CARGO_PKG_VERSION")).unwrap();
         assert_eq!(install_when_idle(&paths, &mut deploy, wait, TICK), Ok(()));
+    }
+
+    /// 먼저 기다리던 설치가 그만두며 남긴 까닭은, 나중 설치가 끝나면 옛것이다. 그 까닭은 나중 설치가 기다리는 동안에도 생긴다
+    #[test]
+    fn finished_install_clears_reason_left_by_earlier_one() {
+        let _serial = crate::test_support::serial();
+        let (_root, paths) = profile();
+        let mut deploy = || {
+            record_error(&paths, "기다리다 그만두었습니다");
+            Ok(())
+        };
+        let wait = Duration::from_secs(20);
+        assert_eq!(install_when_idle(&paths, &mut deploy, wait, TICK), Ok(()));
+        assert_eq!(take_error(&paths), None);
+    }
+
+    /// 동기화를 기다리는 동안 다음 버전의 설치도 줄을 서면, 어느 쪽이 먼저 잠금을 잡든 새 버전이 남아야 한다
+    #[test]
+    fn late_install_does_not_replace_newer_version() {
+        let _serial = crate::test_support::serial();
+        let (_root, paths) = profile();
+        let wait = Duration::from_secs(20);
+        for (installed, deploys) in [("99.0.0", 0), (env!("CARGO_PKG_VERSION"), 1), ("0.0.1", 1)] {
+            fs::write(paths.installed_version(), installed).unwrap();
+            let mut count = 0;
+            let mut deploy = || {
+                count += 1;
+                Ok(())
+            };
+            assert_eq!(install_when_idle(&paths, &mut deploy, wait, TICK), Ok(()));
+            assert_eq!(count, deploys, "{installed}");
+        }
     }
 
     #[test]

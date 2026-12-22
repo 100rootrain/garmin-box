@@ -97,6 +97,11 @@ impl Paths {
         self.state.join("update-error.txt")
     }
 
+    /// 설치된 실행 파일의 버전. 늦게 차례가 온 예전 설치가 새 버전을 되돌리지 않게 본다
+    pub fn installed_version(&self) -> PathBuf {
+        self.state.join("version.txt")
+    }
+
     pub fn garmindb_dir(&self) -> PathBuf {
         self.home.join(".GarminDb")
     }
