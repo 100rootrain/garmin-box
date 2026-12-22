@@ -38,6 +38,7 @@ use crate::paths::{Paths, preflight};
 use crate::runner::{Event, Launch, Mode, RunOptions, RunResult, run_recorded};
 use crate::schedule::{Registration, parse_time};
 use crate::secret;
+use crate::update::{self, Downloaded};
 
 const SAVED_HINT: &str = "저장됨 (바꿀 때만 입력)";
 const DEFAULT_GIST_FILE: &str = "garmin-stats";
@@ -128,6 +129,8 @@ pub struct SetupWindow {
     recent: Vec<String>,
     /// 예약 작업의 실제 상태와 시각. 칸의 시각은 저장한 희망 시각이다
     registered: Registration,
+    /// 받아 둔 새 버전. 창을 닫을 때 설치한다
+    update: Option<Downloaded>,
     progress: Vec<String>,
     progress_scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
@@ -210,6 +213,7 @@ impl SetupWindow {
             settings: Settings::default(),
             recent: Vec::new(),
             registered,
+            update: None,
             progress: Vec::new(),
             progress_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
@@ -228,7 +232,10 @@ impl SetupWindow {
                 this.deploy_failed = true;
                 this.show(Tone::Failure, problem);
             }
-            None => this.start_deploy(None, window, cx),
+            None => {
+                this.start_deploy(None, window, cx);
+                this.fetch_update(cx);
+            }
         }
         this
     }
@@ -363,7 +370,7 @@ impl SetupWindow {
         let (paths, machine) = (self.paths.clone(), self.machine.clone());
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
-                .background_spawn(async move { machine.deploy(&paths) })
+                .background_spawn(async move { deploy_opened(&*machine, &paths) })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 drop(held);
@@ -390,6 +397,28 @@ impl SetupWindow {
                     && deployed
                 {
                     this.save_and_register(at);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 뒤에서 새 버전을 받아 둔다. 실패해도 하던 일에는 지장이 없으므로 진행 기록에만 남긴다.
+    fn fetch_update(&mut self, cx: &mut Context<Self>) {
+        if let Some(error) = update::take_error(&self.paths) {
+            self.append(format!("지난번 업데이트를 설치하지 못했습니다: {error}"));
+        }
+        let (paths, machine) = (self.paths.clone(), self.machine.clone());
+        cx.spawn(async move |this, cx| {
+            let fetched = cx
+                .background_spawn(async move { machine.fetch_update(&paths) })
+                .await;
+            this.update(cx, |this, cx| {
+                match fetched {
+                    Ok(update) => this.update = update,
+                    Err(error) => this.append(format!("업데이트하지 못했습니다: {error}")),
                 }
                 cx.notify();
             })
@@ -560,7 +589,7 @@ impl SetupWindow {
             };
             let prepared = (|| {
                 if deploy {
-                    machine.deploy(&paths)?;
+                    deploy_opened(&*machine, &paths)?;
                     send(Message::Deployed);
                 }
                 prepare(&paths)?;
@@ -959,7 +988,8 @@ impl SetupWindow {
         result
     }
 
-    /// 창을 닫아도 되면 true(저장하지 않은 확인용 토큰은 버린다). 작업 중이면 취소하고, 끝난 뒤 닫는다(C#과 같음).
+    /// 창을 닫아도 되면 true(저장하지 않은 확인용 토큰은 버리고, 받아 둔 새 버전의 설치를 시작한다).
+    /// 작업 중이면 취소하고, 끝난 뒤 닫는다(C#과 같음).
     pub fn close_requested(&mut self) -> bool {
         if self.busy {
             self.closing = true;
@@ -967,6 +997,9 @@ impl SetupWindow {
             return false;
         }
         let _ = fs::remove_file(self.paths.check_token());
+        if let Some(update) = self.update.take() {
+            self.machine.install_update(&self.paths, &update);
+        }
         true
     }
 
@@ -1018,6 +1051,14 @@ impl SetupWindow {
             text(&github["login"])
         ))
     }
+}
+
+/// 연 앱을 설치한다. 마지막으로 연 앱의 버전이 남아야 하므로, 다음 동기화가 전에 업데이트한 앱을 이어받지 않게 링크를 지운다.
+/// `--install`은 지우지 않는다: 그때 닫히는 창이 막 남긴 것일 수 있다. 창은 하나만 열리고, 준비하는 동안에는 업데이트를 시작하지 않는다
+fn deploy_opened(machine: &dyn Machine, paths: &Paths) -> Result<(), String> {
+    machine.deploy(paths)?;
+    let _ = fs::remove_dir_all(paths.pending_dir());
+    Ok(())
 }
 
 fn value(input: &Entity<InputState>, cx: &gpui_kit::App) -> String {
@@ -1172,6 +1213,13 @@ impl Render for SetupWindow {
             }
             Registration::Missing => "자동 실행: 등록되어 있지 않음".to_string(),
         };
+        let update = self.update.as_ref().map(|update| {
+            let text = format!(
+                "새 버전({})을 받았습니다. 창을 닫으면 설치됩니다.",
+                update.version
+            );
+            line("update", text, theme.foreground)
+        });
         let actions = v_flex()
             .gap_3()
             .child(
@@ -1229,6 +1277,8 @@ impl Render for SetupWindow {
                     .overflow_y_scrollbar()
                     .child(v_flex().p_4().gap_4().child(form).child(actions)),
             )
+            // 스크롤 영역에 두면 기본 창에서 가려져, 창을 닫으면 설치된다는 것을 알 수 없다
+            .children(update.map(|update| div().px_4().py_2().child(update)))
             .child(progress)
     }
 }

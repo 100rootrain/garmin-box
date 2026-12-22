@@ -87,6 +87,27 @@ impl Paths {
         self.state.join("status.json")
     }
 
+    /// 받아 둔 새 버전 (버전마다 폴더 하나)
+    pub fn update_dir(&self) -> PathBuf {
+        self.state.join("update")
+    }
+
+    /// 설치하지 못한 까닭. 창이 없을 때 실패하므로 남겨 두었다가 다음에 창을 열 때 알린다
+    pub fn update_error(&self) -> PathBuf {
+        self.state.join("update-error.txt")
+    }
+
+    /// 설치된 실행 파일의 버전. 늦게 차례가 온 예전 설치가 새 버전을 되돌리지 않게 본다
+    pub fn installed_version(&self) -> PathBuf {
+        self.state.join("version.txt")
+    }
+
+    /// 업데이트로 바꾼 앱을 가리키는 링크를 두는 폴더(Mac만, `update::leave_link`).
+    /// 앱이 설치된 것보다 새 버전이면 설치가 끊긴 것이라, 다음 동기화가 앱의 실행 파일을 설치한다
+    pub fn pending_dir(&self) -> PathBuf {
+        self.state.join("next")
+    }
+
     pub fn garmindb_dir(&self) -> PathBuf {
         self.home.join(".GarminDb")
     }

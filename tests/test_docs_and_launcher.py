@@ -38,5 +38,11 @@ class BeginnerGuideTests(unittest.TestCase):
         self.assertIn('GarminBox" --sync', launcher)
         self.assertNotIn("garmin_tokens.json", launcher)   # 토큰 삭제 재시도는 하지 않는다
 
+    def test_release_guide_covers_updates(self):
+        for name in ("README.md", "README.en.md"):
+            readme = (ROOT / name).read_text(encoding="utf-8")
+            for text in ("release.ps1 -Publish", "latest.json", "~/.garmin-box-release/updater.key", "PUBLIC_KEY"):
+                self.assertIn(text, readme, name)
+
     def test_english_readme_accepts_uri_dsn(self):
         self.assertNotIn("not a URL", (ROOT / "README.en.md").read_text(encoding="utf-8"))
