@@ -57,11 +57,29 @@ function Get-KeyId([string]$wrapped) {
     [Convert]::ToHexString([Convert]::FromBase64String(($text -split "`n")[1].Trim())[2..9])
 }
 
+# 서명하고 서명 글을 돌려준다. 비밀번호가 틀리거나 앱의 PUBLIC_KEY와 다른 키면 멈춘다
+function Get-Signature([string]$file) {
+    try {
+        $env:CARGO_PACKAGER_SIGN_PRIVATE_KEY = (Get-Content -Raw $keyPath).Trim()
+        $env:CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD = $password
+        cargo packager signer sign $file | Out-Host
+        if ($LASTEXITCODE) { throw '서명하지 못했습니다. 비밀번호를 확인하세요.' }
+    } finally {
+        Remove-Item Env:CARGO_PACKAGER_SIGN_PRIVATE_KEY, Env:CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
+    }
+    $signature = (Get-Content -Raw "$file.sig").Trim()
+    $appKey = [regex]::Match((Get-Content -Raw (Join-Path $desktop 'src/update.rs')), 'const PUBLIC_KEY: &str =\s*"([^"]+)"').Groups[1].Value
+    if ((Get-KeyId $signature) -ne (Get-KeyId $appKey)) { throw '서명한 키가 앱의 PUBLIC_KEY와 다릅니다. 깔린 앱이 모두 거절하므로 올리지 않습니다.' }
+    $signature
+}
+
 if ($Publish) {
     # 오래 걸리는 빌드 전에 막힐 일을 먼저 확인한다
     $commit = git -C $root rev-parse HEAD
     if ($LASTEXITCODE) { throw '지금 커밋을 알 수 없습니다' }
     if (git -C $root status --porcelain --untracked-files=no) { throw '커밋하지 않은 변경이 있습니다. 커밋한 뒤 돌리세요.' }
+    gh api "repos/$repo/commits/$commit" --silent
+    if ($LASTEXITCODE) { throw "지금 커밋이 GitHub에 없습니다. 푸시한 뒤 돌리세요: $commit" }
     # 두 PC가 같은 소스로 빌드했는지 초안 노트로 확인한다. HTML 주석이라 릴리스 페이지에는 보이지 않는다
     $commitMark = "<!-- commit: $commit -->"
     $tags = gh release list -R $repo --limit 100 --json tagName --jq '.[].tagName'
@@ -70,6 +88,8 @@ if ($Publish) {
     if ($started) { Get-Draft | Out-Null }
     if (-not (Test-Path $keyPath)) { throw "서명 키가 없습니다: $keyPath (README의 릴리스 절)" }
     $password = Read-Host -MaskInput '서명 키 비밀번호'
+    $probe = (New-TemporaryFile).FullName # 빌드가 끝난 뒤가 아니라 지금 비밀번호와 키를 확인한다
+    try { Get-Signature $probe | Out-Null } finally { Remove-Item $probe, "$probe.sig" -ErrorAction SilentlyContinue }
 }
 
 & (Join-Path $PSScriptRoot 'build-runtime.ps1')
@@ -138,17 +158,7 @@ if ($IsWindows) {
     if ($LASTEXITCODE) { throw 'app archive failed' }
     Copy-Item $signed $dist
 }
-try {
-    $env:CARGO_PACKAGER_SIGN_PRIVATE_KEY = (Get-Content -Raw $keyPath).Trim()
-    $env:CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD = $password
-    cargo packager signer sign $signed
-    if ($LASTEXITCODE) { throw '서명하지 못했습니다. 비밀번호를 확인하세요.' }
-} finally {
-    Remove-Item Env:CARGO_PACKAGER_SIGN_PRIVATE_KEY, Env:CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
-}
-$signature = (Get-Content -Raw "$signed.sig").Trim()
-$appKey = [regex]::Match((Get-Content -Raw (Join-Path $desktop 'src/update.rs')), 'const PUBLIC_KEY: &str =\s*"([^"]+)"').Groups[1].Value
-if ((Get-KeyId $signature) -ne (Get-KeyId $appKey)) { throw '서명한 키가 앱의 PUBLIC_KEY와 다릅니다. 깔린 앱이 모두 거절하므로 올리지 않습니다.' }
+$signature = Get-Signature $signed
 
 # latest.json은 다른 PC가 올린 칸을 그대로 두고 이 PC의 칸만 바꾼다
 if (-not $started) {
