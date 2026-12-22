@@ -964,6 +964,23 @@ fn downloaded_update_is_announced_and_installed_on_close(cx: &mut TestAppContext
     assert_eq!(env.machine.calls(), ["deploy", "install 9.9.9"]);
 }
 
+/// README는 이 안내가 보이면 창을 닫으라고 한다: 가장 작은 창에서도 스크롤 없이 보인다
+#[gpui_kit::test]
+fn update_notice_is_never_scrolled_out_of_view(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let env = env_with(json!({}), updating_machine());
+    let handle = open(cx, &env);
+    cx.simulate_window_resize(handle, size(px(640.), px(560.)));
+    ui(cx, handle, |window, _| {
+        let update = window.find("update").bounds();
+        let progress = window.find("progress").bounds();
+        assert!(
+            update.bottom() <= progress.top(),
+            "안내 {update:?}, 진행 기록 {progress:?}"
+        );
+    });
+}
+
 /// 작업 중에 닫으면 취소하고 끝난 뒤 닫힌다. 설치도 그때 한 번만 시작한다
 #[gpui_kit::test]
 fn closing_during_work_installs_after_it_ends(cx: &mut TestAppContext) {

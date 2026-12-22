@@ -1242,8 +1242,7 @@ impl Render for SetupWindow {
                     .child(line("schedule-line", schedule, theme.foreground))
                     .child(Button::new("register").label("자동 실행 등록").disabled(!enabled.register).on_click(cx.listener(|this, _, window, cx| this.on_register(window, cx))))
                     .child(Button::new("unregister").label("자동 실행 해제").disabled(!enabled.unregister).on_click(cx.listener(|this, _, _, cx| this.on_unregister(cx)))),
-            )
-            .children(update);
+            );
         let progress = div()
             .id("progress")
             .test_support()
@@ -1270,6 +1269,8 @@ impl Render for SetupWindow {
                     .overflow_y_scrollbar()
                     .child(v_flex().p_4().gap_4().child(form).child(actions)),
             )
+            // 스크롤 영역에 두면 기본 창에서 가려져, 창을 닫으면 설치된다는 것을 알 수 없다
+            .children(update.map(|update| div().px_4().py_2().child(update)))
             .child(progress)
     }
 }
