@@ -254,19 +254,22 @@ pub fn check(paths: &Paths) -> Result<Option<Downloaded>, String> {
 
 /// 창이 닫히는 순간 부른다. 받은 프로그램을 띄우고 기다리지 않는다. 실패는 다음에 창을 열 때 알린다.
 pub fn start_install(paths: &Paths, update: &Downloaded) {
-    if let Err(error) = launch(update) {
+    if let Err(error) = launch(paths, update) {
         record_error(paths, &error);
     }
 }
 
-fn launch(update: &Downloaded) -> Result<(), String> {
+#[cfg_attr(windows, allow(unused_variables))] // paths는 Mac만 쓴다
+fn launch(paths: &Paths, update: &Downloaded) -> Result<(), String> {
     #[cfg(windows)]
     let program = update.file.clone();
     // 번들을 먼저 바꾼다. 설치 폴더만 새 버전이면 다음에 연 예전 앱이 되돌린다
     #[cfg(target_os = "macos")]
     let program = {
         let bundle = replaceable_bundle()?;
-        replace_bundle(&bundle, &update.file)?;
+        replace_bundle(&bundle, &update.file, &paths.pending_exe())?;
+        // 이제 더 예전 버전의 설치가 늦게 차례가 와도 설치 폴더를 바꾸지 않는다
+        let _ = fs::write(paths.installed_version(), update.version.to_string());
         bundle.join("Contents/MacOS/GarminBox")
     };
     let mut command = Command::new(program);
@@ -325,8 +328,9 @@ fn install_when_idle(
         }
         std::thread::sleep(pause);
     }
-    if installed() >= Some(current()) {
-        return Ok(()); // 같이 기다리던 다른 설치가 끝냈다
+    // 같이 기다리던 다른 설치가 끝냈다. Mac은 버전을 먼저 적으므로 새 실행 파일이 제자리로 갔는지도 본다
+    if installed() >= Some(current()) && !paths.pending_exe().exists() {
+        return Ok(());
     }
     Err("설정 창이 열려 있거나 동기화가 끝나지 않아 기다리다 그만두었습니다".into())
 }
@@ -365,8 +369,9 @@ fn staging(bundle: &Path) -> std::io::Result<tempfile::TempDir> {
 
 /// 압축 속의 새 번들과 지금 번들을 한 번에 맞바꾼다. 실패하면 지금 번들이 그대로 남는다.
 /// 두 번에 나눠 옮기면 그 사이에 끝났을 때 앱이 없어진다. 실행 중인 앱은 옮겨져도 끝까지 돈다.
+/// 새 번들이 보이기 전에 새 실행 파일을 `pending`에 놓는다: 설치가 그 뒤에 끊겨도 다음 동기화가 이어서 한다.
 #[cfg(target_os = "macos")]
-fn replace_bundle(bundle: &Path, archive: &Path) -> Result<(), String> {
+fn replace_bundle(bundle: &Path, archive: &Path, pending: &Path) -> Result<(), String> {
     let result = staging(bundle)
         .map_err(|error| error.to_string())
         .and_then(|staging| {
@@ -379,10 +384,18 @@ fn replace_bundle(bundle: &Path, archive: &Path) -> Result<(), String> {
                 .output()
                 .map_err(|error| error.to_string())?;
             let new = staging.path().join("garmin-box.app");
-            if !unpacked.status.success() || !new.join("Contents/MacOS/GarminBox").is_file() {
+            let exe = new.join("Contents/MacOS/GarminBox");
+            if !unpacked.status.success() || !exe.is_file() {
                 return Err(String::from_utf8_lossy(&unpacked.stderr).trim().to_string());
             }
-            swap(&new, bundle).map_err(|error| error.to_string())
+            let partial = pending.with_extension("part"); // 쓰다 끊긴 파일을 다음 동기화가 설치하지 않게
+            fs::copy(&exe, &partial)
+                .and_then(|_| fs::rename(&partial, pending))
+                .map_err(|error| error.to_string())?;
+            swap(&new, bundle).map_err(|error| {
+                let _ = fs::remove_file(pending); // 앱이 예전 버전 그대로면 설치 폴더도 그대로 둔다
+                error.to_string()
+            })
         }); // 여기서 임시 폴더를 지운다. 바꿨으면 예전 번들, 아니면 새 번들이 들어 있다
     result.map_err(|error| format!("앱을 새 버전으로 바꾸지 못했습니다: {error}"))
 }
@@ -670,8 +683,12 @@ mod tests {
         let wait = Duration::from_millis(50);
         let error = install_when_idle(&paths, &mut deploy, wait, TICK).unwrap_err();
         assert!(error.contains("동기화가 끝나지 않아"), "{error}");
-        // 같이 기다리던 다른 설치가 끝냈으면 실패가 아니다
+        // Mac은 앱 번들을 바꿀 때 버전부터 적는다. 새 실행 파일이 아직 제자리에 없으면 끝난 것이 아니다
         fs::write(paths.installed_version(), env!("CARGO_PKG_VERSION")).unwrap();
+        fs::write(paths.pending_exe(), "새 실행 파일").unwrap();
+        assert!(install_when_idle(&paths, &mut deploy, wait, TICK).is_err());
+        // 같이 기다리던 다른 설치가 끝냈으면 실패가 아니다
+        fs::remove_file(paths.pending_exe()).unwrap();
         assert_eq!(install_when_idle(&paths, &mut deploy, wait, TICK), Ok(()));
     }
 
@@ -756,14 +773,16 @@ mod tests {
         let bundle = app(&applications, "old");
         fs::write(bundle.join("Contents/removed-in-new"), "").unwrap();
         let archive = pack(&build, root.path());
+        let pending = root.path().join("GarminBox.next");
         let before = unsafe { libc::umask(0o077) }; // main과 같게
-        let result = replace_bundle(&bundle, &archive);
+        let result = replace_bundle(&bundle, &archive, &pending);
         unsafe { libc::umask(before) };
         assert_eq!(result, Ok(()));
         assert_eq!(
             installed(&applications),
             ("new".into(), vec!["garmin-box.app".into()])
         );
+        assert_eq!(fs::read_to_string(&pending).unwrap(), "new"); // 설치가 끊기면 다음 동기화가 이것으로 이어서 설치한다
         assert!(!bundle.join("Contents/removed-in-new").exists());
         assert_eq!(
             fs::metadata(&bundle).unwrap().permissions().mode() & 0o777,
@@ -779,8 +798,9 @@ mod tests {
         let applications = root.path().join("Applications");
         let bundle = app(&applications, "old");
         let archive = root.path().join("broken.tar.gz");
+        let pending = root.path().join("GarminBox.next");
         fs::write(&archive, "압축 아님").unwrap();
-        let error = replace_bundle(&bundle, &archive).unwrap_err();
+        let error = replace_bundle(&bundle, &archive, &pending).unwrap_err();
         assert!(
             error.starts_with("앱을 새 버전으로 바꾸지 못했습니다: "),
             "{error}"
@@ -789,6 +809,23 @@ mod tests {
             installed(&applications),
             ("old".into(), vec!["garmin-box.app".into()])
         );
+        assert!(!pending.exists()); // 앱이 예전 버전이면 설치 폴더도 그대로 둔다
+    }
+
+    /// 새 실행 파일을 놓은 뒤에 맞바꾸지 못해도 앱과 설치 폴더가 예전 버전으로 맞는다
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn failed_swap_leaves_nothing_to_install() {
+        let _serial = crate::test_support::serial();
+        let root = tempfile::tempdir().unwrap();
+        let (applications, build) = (root.path().join("Applications"), root.path().join("build"));
+        fs::create_dir(&applications).unwrap();
+        let archive = pack(&build, root.path());
+        let pending = root.path().join("GarminBox.next");
+        let missing = applications.join("garmin-box.app"); // 없는 번들과는 맞바꿀 수 없다
+        assert!(replace_bundle(&missing, &archive, &pending).is_err());
+        assert!(!pending.exists());
+        assert_eq!(fs::read_dir(&applications).unwrap().count(), 0);
     }
 
     /// 앱 옆에 있던 폴더는 이름이 비슷해도 이 실행이 만든 것이 아니다
@@ -804,7 +841,8 @@ mod tests {
         fs::write(&mine, "내 파일").unwrap();
         drop(staging(&bundle).unwrap()); // 쓸 수 있는 위치인지 볼 때
         let archive = pack(&build, root.path());
-        assert_eq!(replace_bundle(&bundle, &archive), Ok(())); // 바꿀 때
+        let pending = root.path().join("GarminBox.next");
+        assert_eq!(replace_bundle(&bundle, &archive, &pending), Ok(())); // 바꿀 때
         assert_eq!(fs::read_to_string(&mine).unwrap(), "내 파일");
         assert_eq!(fs::read_dir(&applications).unwrap().count(), 2); // 임시 폴더는 남지 않는다
     }

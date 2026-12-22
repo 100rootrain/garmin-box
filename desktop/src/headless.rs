@@ -124,6 +124,16 @@ pub(crate) fn sync_with(
     {
         return 0;
     }
+    // 업데이트가 앱 번들만 바꾸고 끊겼으면(창을 닫자마자 Mac을 끔) 설치를 이어서 하고, 새 프로그램으로 처음부터 다시 돈다.
+    // 성공하면 돌아오지 않고 잠금도 풀린다. 새 프로그램을 띄우지 못하면 이번만 예전 버전으로 돈다
+    #[cfg(target_os = "macos")]
+    if install::place_pending(paths) {
+        use std::os::unix::process::CommandExt as _;
+        let _ = std::process::Command::new(paths.exe())
+            .arg("--sync")
+            .args(scheduled.then_some("--scheduled"))
+            .exec();
+    }
     let options = RunOptions {
         prompt: false,
         ..RunOptions::new(Mode::Sync)
