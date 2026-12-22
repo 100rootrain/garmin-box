@@ -8,6 +8,7 @@ pub mod runner;
 pub mod schedule;
 pub mod secret;
 pub mod ui;
+pub mod update;
 
 #[cfg(test)]
 pub(crate) mod test_support;

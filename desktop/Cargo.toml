@@ -23,6 +23,10 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.10.9"
 tar = "0.4"
+# 자동 업데이트(src/update.rs): 받기와 서명 확인. TLS는 OS 내장을 쓴다: rustls는 C 코드를 빌드해 Mac에서 Windows용 cargo check를 할 수 없다
+base64 = "0.22.1"
+minisign-verify = "0.2.5"
+ureq = { version = "3.5.2", default-features = false, features = ["native-tls-no-default"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

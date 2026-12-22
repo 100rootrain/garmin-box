@@ -143,10 +143,12 @@ pub fn deploy_with(paths: &Paths, payload: Option<(&[u8], &str)>) -> Result<(), 
     let (archive, sha256) = payload.ok_or(
         "이 빌드에는 Python 번들이 없습니다. build/release.ps1로 만든 실행 파일을 쓰세요.",
     )?;
+    // 실행 파일을 먼저 바꾼다: 열려 있어 못 바꾸면 런타임도 그대로 두어 예전 버전끼리 맞는다. 반대로 런타임에서
+    // 멈추면 새 실행 파일이 다음에 열릴 때 이어서 푼다
+    copy_self(paths)?;
     if !is_current(&paths.runtime(), sha256) {
         extract_runtime(archive, sha256, &paths.runtime())?;
     }
-    copy_self(paths)?;
     #[cfg(target_os = "macos")]
     crate::schedule::mac::migrate_legacy(paths)?;
     Ok(())
@@ -294,6 +296,18 @@ mod tests {
             deploy_with(&paths, None).unwrap_err(),
             "이 빌드에는 Python 번들이 없습니다. build/release.ps1로 만든 실행 파일을 쓰세요."
         );
+    }
+
+    /// 열려 있는 실행 파일을 못 바꿨는데 런타임만 새것이면 예약이 섞인 버전으로 돈다
+    #[test]
+    fn blocked_executable_leaves_runtime_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::under(root.path(), &root.path().join("state"));
+        let runtime = old_runtime(&paths.state());
+        fs::create_dir_all(paths.exe().join("blocked")).unwrap(); // 바꿀 수 없는 자리
+        let (bytes, sha) = archive();
+        assert!(deploy_with(&paths, Some((&bytes, &sha))).is_err());
+        assert_eq!(fs::read_to_string(runtime.join("old.txt")).unwrap(), "old");
     }
 
     #[test]

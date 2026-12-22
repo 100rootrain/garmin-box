@@ -87,6 +87,16 @@ impl Paths {
         self.state.join("status.json")
     }
 
+    /// 받아 둔 새 버전 (버전마다 폴더 하나)
+    pub fn update_dir(&self) -> PathBuf {
+        self.state.join("update")
+    }
+
+    /// 설치하지 못한 까닭. 창이 없을 때 실패하므로 남겨 두었다가 다음에 창을 열 때 알린다
+    pub fn update_error(&self) -> PathBuf {
+        self.state.join("update-error.txt")
+    }
+
     pub fn garmindb_dir(&self) -> PathBuf {
         self.home.join(".GarminDb")
     }
