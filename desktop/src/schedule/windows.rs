@@ -3,7 +3,7 @@
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use roxmltree::{Document, Node};
 
-use super::Registration;
+use super::{Registration, next_run};
 
 pub const TASK_NAME: &str = "garmin-box";
 const NS: &str = "http://schemas.microsoft.com/windows/2004/02/mit/task";
@@ -123,7 +123,7 @@ pub fn is_ours(xml: &str, exe: &str) -> bool {
         .any(|(command, _)| expand_env(command).to_lowercase() == exe.to_lowercase())
 }
 
-/// 다시 읽은 정의로 본 이 실행 파일 작업의 상태. 켜져 있고 종료 시각이 지나지 않은 매일(DaysInterval 1) 트리거의
+/// 다시 읽은 정의로 본 이 실행 파일 작업의 상태. 켜져 있고 다음 실행이 종료 시각 전인 매일(DaysInterval 1) 트리거의
 /// 시:분이 실제 실행 시각이다: 등록이 거절돼도 작업은 이 시각에 돈다. 그런 트리거가 없거나 작업이 꺼졌으면 NotDaily
 pub fn registration_of(xml: &str, exe: &str, enabled: bool, now: DateTime<Local>) -> Registration {
     if !is_ours(xml, exe) {
@@ -144,11 +144,14 @@ pub fn registration_of(xml: &str, exe: &str, enabled: bool, now: DateTime<Local>
                     child(Some(*trigger), "ScheduleByDay"),
                     "DaysInterval",
                 )) == Some("1")
-                && text(child(Some(*trigger), "EndBoundary")).is_none_or(|end| !ended(end, now))
         })
         .find_map(|trigger| {
             let (_, time) = text(child(Some(trigger), "StartBoundary"))?.split_once('T')?;
-            NaiveTime::parse_from_str(time.get(..5)?, "%H:%M").ok()
+            let at = NaiveTime::parse_from_str(time.get(..5)?, "%H:%M").ok()?;
+            let next = next_run(at, now.naive_local());
+            text(child(Some(trigger), "EndBoundary"))
+                .is_none_or(|end| !ended(end, next))
+                .then_some(at)
         });
     match daily {
         Some(at) if enabled => Registration::Daily(at),
@@ -156,12 +159,13 @@ pub fn registration_of(xml: &str, exe: &str, enabled: bool, now: DateTime<Local>
     }
 }
 
-/// 트리거 종료 시각(EndBoundary)이 지났는지. 오프셋이 없으면 이 PC의 현지 시각이다. 읽지 못하면 지나지 않은 것으로 본다
-fn ended(end: &str, now: DateTime<Local>) -> bool {
+/// 트리거 종료 시각(EndBoundary)이 현지 시각 run 이전인지. 오프셋이 없으면 이 PC의 현지 시각이다. 읽지 못하면 아닌 것으로 본다
+fn ended(end: &str, run: NaiveDateTime) -> bool {
     match DateTime::parse_from_rfc3339(end) {
-        Ok(end) => end <= now,
-        Err(_) => NaiveDateTime::parse_from_str(end, "%Y-%m-%dT%H:%M:%S%.f")
-            .is_ok_and(|end| end <= now.naive_local()),
+        Ok(end) => end.with_timezone(&Local).naive_local() <= run,
+        Err(_) => {
+            NaiveDateTime::parse_from_str(end, "%Y-%m-%dT%H:%M:%S%.f").is_ok_and(|end| end <= run)
+        }
     }
 }
 
@@ -446,7 +450,7 @@ mod tests {
         // '표준 시간대 간 동기화'를 켜면 시각 뒤에 오프셋이 붙는다
         let synced = built().replace("T09:10:00<", "T06:45:00+09:00<");
         assert_eq!(state(&synced, true), Daily(six_45));
-        // 종료 시각(EndBoundary)이 지난 트리거로는 시작하지 않는다. 오프셋이 없으면 현지 시각이다
+        // 다음 실행이 종료 시각(EndBoundary) 전에 없는 트리거로는 시작하지 않는다. 오프셋이 없으면 현지 시각이다
         let ending = |end: &str| {
             built().replace(
                 "</StartBoundary>",
@@ -455,9 +459,15 @@ mod tests {
         };
         assert_eq!(state(&ending("2026-12-22T08:59:00"), true), NotDaily);
         assert_eq!(state(&ending("2026-10-30T00:00:00+09:00"), true), NotDaily);
-        assert_eq!(state(&ending("2026-12-22T09:01:00"), true), Daily(at()));
-        // 만료된 트리거 뒤의 유효한 매일 트리거가 실제 실행 시각이다
-        let later = ending("2026-10-30T00:00:00").replace(
+        // 종료 시각은 아직이지만 오늘 09:10 실행이 그 뒤다
+        assert_eq!(state(&ending("2026-12-22T09:01:00"), true), NotDaily);
+        assert_eq!(state(&ending("2026-12-22T09:11:00"), true), Daily(at()));
+        assert_eq!(
+            state(&ending("2027-01-01T00:00:00+09:00"), true),
+            Daily(at())
+        );
+        // 실행 기회가 남지 않은 트리거 뒤의 유효한 매일 트리거가 실제 실행 시각이다
+        let later = ending("2026-12-22T09:01:00").replace(
             "</Triggers>",
             "<CalendarTrigger><StartBoundary>2026-10-29T06:45:00</StartBoundary><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger></Triggers>",
         );
